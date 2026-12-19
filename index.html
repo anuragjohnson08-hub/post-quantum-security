@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Post-Quantum Security & Anti-Tamper System — Install Guide</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { scroll-behavior: smooth; }
+body {
+  background: #0a0a0a;
+  color: #ffffff;
+  font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+  line-height: 1.6;
+  min-height: 100vh;
+}
+.container { max-width: 960px; margin: 0 auto; padding: 32px 16px; }
+header {
+  border-bottom: 2px solid #FF6B00;
+  padding-bottom: 24px;
+  margin-bottom: 32px;
+}
+h1 { font-size: 1.75rem; font-weight: 700; color: #FF6B00; margin-bottom: 8px; }
+.subtitle { color: #aaaaaa; font-size: 0.9rem; }
+.repo-link { color: #FF6B00; text-decoration: none; border-bottom: 1px solid #FF6B00; }
+.repo-link:hover { color: #ffffff; border-bottom-color: #ffffff; }
+.card {
+  background: #141414;
+  border: 1px solid #333333;
+  border-radius: 12px;
+  padding: 24px;
+  margin-bottom: 24px;
+}
+.card h2 { color: #ffffff; font-size: 1.25rem; margin-bottom: 16px; border-bottom: 1px solid #333333; padding-bottom: 8px; }
+code {
+  background: #000000;
+  color: #4ade80;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85em;
+}
+pre {
+  background: #000000;
+  border: 1px solid #333333;
+  border-radius: 8px;
+  padding: 16px;
+  overflow-x: auto;
+  margin: 16px 0;
+}
+pre code {
+  background: transparent;
+  color: #ffffff;
+  padding: 0;
+  font-size: 0.85rem;
+  display: block;
+}
+.step {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 12px;
+  align-items: flex-start;
+}
+.step-num {
+  background: #FF6B00;
+  color: #0a0a0a;
+  font-weight: 700;
+  padding: 2px 10px;
+  border-radius: 50%;
+  font-size: 0.9rem;
+  min-width: 28px;
+  text-align: center;
+}
+.step-text { flex: 1; }
+.warning {
+  background: rgba(248, 113, 113, 0.1);
+  border: 1px solid #f87171;
+  border-radius: 8px;
+  padding: 16px;
+  margin: 24px 0;
+}
+.warning h3 { color: #f87171; margin-bottom: 8px; }
+.warning p { color: #ffffff; font-size: 0.9rem; margin: 0; }
+.table-wrap { overflow-x: auto; margin: 16px 0; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #333333; padding: 10px; text-align: left; }
+th { background: #1a1a1a; color: #FF6B00; }
+td code { font-size: 0.8rem; }
+.footer {
+  margin-top: 48px;
+  padding-top: 24px;
+  border-top: 1px solid #333333;
+  color: #666666;
+  font-size: 0.85rem;
+  text-align: center;
+}
+@media (max-width: 480px) {
+  .container { padding: 16px; }
+  h1 { font-size: 1.4rem; }
+}
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>Post-Quantum Security &amp; Anti-Tamper System</h1>
+    <p class="subtitle">Lightweight PQC security stack for low-spec Windows 10 PCs</p>
+    <p style="margin-top:8px;"><a href="https://github.com/anuragjohnson08-hub/post-quantum-security" class="repo-link">View on GitHub &rarr;</a></p>
+  </header>
+
+  <div class="card">
+    <h2>1. Prerequisites</h2>
+    <ul style="margin-left: 20px; margin-bottom: 0;">
+      <li>Windows 10 (64-bit)</li>
+      <li>Python 3.10+ from <a href="https://www.python.org/downloads/windows/" style="color:#FF6B00;">python.org</a></li>
+      <li>Git for Windows (for cloning / pushing)</li>
+      <li>Webcam (required for <code>presence_guard.py</code>)</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2>2. Clone the Repository</h2>
+    <div class="step">
+      <span class="step-num">1</span>
+      <div class="step-text"><code>git clone https://github.com/anuragjohnson08-hub/post-quantum-security.git</code></div>
+    </div>
+    <div class="step">
+      <span class="step-num">2</span>
+      <div class="step-text"><code>cd post-quantum-security</code></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>3. Create Virtual Environment</h2>
+    <pre><code>python -m venv .venv
+.venv\Scripts\activate</code></pre>
+  </div>
+
+  <div class="card">
+    <h2>4. Install Dependencies</h2>
+    <pre><code>pip install --upgrade pip
+pip install -r requirements.txt</code></pre>
+    <p style="font-size:0.85rem; color:#aaaaaa;">Dependencies: <code>cryptography</code>, <code>liboqs-python</code>, <code>opencv-python</code>, <code>mediapipe</code></p>
+    <p style="font-size:0.85rem; color:#aaaaaa;">If <code>liboqs-python</code> C-binaries are unavailable on Windows, <code>crypto_core.py</code> automatically falls back to X25519 / Ed25519.</p>
+  </div>
+
+  <div class="card">
+    <h2>5. Quick Test — All Four Modules</h2>
+
+    <div class="step">
+      <span class="step-num">a</span>
+      <div class="step-text"><strong>crypto_core.py</strong></div>
+    </div>
+    <pre><code>python crypto_core.py generate-keypair --out keys/dev_keypair.json
+mkdir artifacts\demo
+echo hello world &gt; artifacts\demo\file.txt
+python crypto_core.py sign-folder artifacts\demo --key keys/dev_keypair.json --out signatures\demo.sig
+python crypto_core.py verify-folder artifacts\demo --sig signatures\demo.sig</code></pre>
+
+    <div class="step">
+      <span class="step-num">b</span>
+      <div class="step-text"><strong>presence_guard.py</strong> (headless, no preview window)</div>
+    </div>
+    <pre><code>python presence_guard.py --headless --timeout 7 --fps 5</code></pre>
+
+    <div class="step">
+      <span class="step-num">c</span>
+      <div class="step-text"><strong>audit_logger.py</strong></div>
+    </div>
+    <pre><code>python audit_logger.py log session_start '{"token_id": "abc123"}'
+python audit_logger.py verify
+python audit_logger.py batch --pub keys/dev_keypair.json --mock-sync</code></pre>
+
+    <div class="step">
+      <span class="step-num">d</span>
+      <div class="step-text"><strong>viewer_app.py</strong></div>
+    </div>
+    <pre><code>python viewer_app.py --blob-dir logs --key keys/dev_keypair.json list
+python viewer_app.py --serve --blob-dir logs --key keys/dev_keypair.json</code></pre>
+    <p style="font-size:0.85rem; color:#aaaaaa;">Web UI opens at <code>http://127.0.0.1:8080</code></p>
+  </div>
+
+  <div class="warning">
+    <h3>⚠️ Important Security Notes</h3>
+    <p>Dev keypairs in <code>keys/</code> are plaintext JSON — for development only. Production deployments must store private keys in hardware (TPM / FIDO2 / HSM). Never commit <code>keys/</code>, <code>logs/</code>, <code>.venv/</code>, or <code>*.db</code> to GitHub — they are covered by <code>.gitignore</code>.</p>
+  </div>
+
+  <div class="footer">
+    MIT License &mdash; Copyright (c) 2026 Anurag Johnson &mdash;
+    <a href="https://github.com/anuragjohnson08-hub/post-quantum-security" style="color:#FF6B00;">GitHub Repo</a>
+  </div>
+</div>
+</body>
+</html>
