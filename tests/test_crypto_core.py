@@ -86,7 +86,7 @@ class TestSignEncryptAndFailClosed(unittest.TestCase):
         kp = crypto_core.generate_keypair(force_fallback=True)
         plaintext = b'{"secret":"audit-log-entry"}'
         pkg = crypto_core.encrypt_for_recipient(plaintext, kp.kem_public_bytes(), mode=kp.mode)
-        self.assertEqual(pkg.aad_version, 1)
+        self.assertEqual(pkg.aad_version, crypto_core.LATEST_AAD_VERSION)
         decrypted = crypto_core.decrypt_for_recipient(pkg, kp.kem_private_bytes())
         self.assertEqual(decrypted, plaintext)
 
@@ -105,25 +105,29 @@ class TestSignEncryptAndFailClosed(unittest.TestCase):
         with self.assertRaises(InvalidTag):
             crypto_core.decrypt_for_recipient(pkg, kp.kem_private_bytes())
 
-    def test_no_silent_pqc_downgrade_when_liboqs_missing(self):
-        if crypto_core._LIBOQS_AVAILABLE:
-            self.skipTest("liboqs is installed in this environment")
-        with self.assertRaises(RuntimeError):
-            crypto_core.sign_data(b"\x00" * 32, b"data", crypto_core.MODE_PQC)
-        with self.assertRaises(RuntimeError):
-            crypto_core.verify_signature(b"\x00" * 32, b"data", b"\x00" * 64, crypto_core.MODE_PQC)
-        with self.assertRaises(RuntimeError):
-            crypto_core.encrypt_for_recipient(b"data", b"\x00" * 32, mode=crypto_core.MODE_PQC)
-        fake_pkg = crypto_core.EncryptedPackage(
-            mode=crypto_core.MODE_PQC,
-            kem_ciphertext_b64=crypto_core._b64e(b"ct"),
-            ephemeral_public_key_b64=None,
-            nonce_b64=crypto_core._b64e(b"\x00" * 12),
-            ciphertext_b64=crypto_core._b64e(b"x"),
-            tag_b64=crypto_core._b64e(b"\x00" * 16),
-        )
-        with self.assertRaises(RuntimeError):
-            crypto_core.decrypt_for_recipient(fake_pkg, b"\x00" * 32)
+    def test_no_silent_pqc_downgrade_when_backend_missing(self):
+        from unittest import mock
+
+        with (
+            mock.patch.object(crypto_core, "_CRYPTO_PQC_AVAILABLE", False),
+            mock.patch.object(crypto_core, "_LIBOQS_AVAILABLE", False),
+        ):
+            with self.assertRaises(RuntimeError):
+                crypto_core.sign_data(b"\x00" * 32, b"data", crypto_core.MODE_PQC)
+            with self.assertRaises(RuntimeError):
+                crypto_core.verify_signature(b"\x00" * 32, b"data", b"\x00" * 64, crypto_core.MODE_PQC)
+            with self.assertRaises(RuntimeError):
+                crypto_core.encrypt_for_recipient(b"data", b"\x00" * 32, mode=crypto_core.MODE_PQC)
+            fake_pkg = crypto_core.EncryptedPackage(
+                mode=crypto_core.MODE_PQC,
+                kem_ciphertext_b64=crypto_core._b64e(b"ct"),
+                ephemeral_public_key_b64=None,
+                nonce_b64=crypto_core._b64e(b"\x00" * 12),
+                ciphertext_b64=crypto_core._b64e(b"x"),
+                tag_b64=crypto_core._b64e(b"\x00" * 16),
+            )
+            with self.assertRaises(RuntimeError):
+                crypto_core.decrypt_for_recipient(fake_pkg, b"\x00" * 32)
 
 
 class TestFolderSigning(unittest.TestCase):

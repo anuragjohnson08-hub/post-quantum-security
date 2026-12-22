@@ -1,4 +1,9 @@
+# Core dependency (includes native ML-KEM-768 / ML-DSA-65 in cryptography 50.x+)
 cryptography>=41.0.0
-liboqs-python>=0.8.0
+
+# Optional: legacy liboqs backend (only needed if cryptography lacks mlkem/mldsa)
+# liboqs-python>=0.10.0
+
+# Optional: presence_guard.py webcam auto-lock
 opencv-python>=4.8.0
 mediapipe>=0.10.0

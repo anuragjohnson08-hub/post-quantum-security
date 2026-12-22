@@ -42,10 +42,24 @@ from typing import Any, Dict, List, Optional
 
 try:
     from .audit_logger import AuditLogger, BLOB_EXTENSION, GENESIS_HASH, HASH_VERSION
-    from .crypto_core import EncryptedPackage, Keypair, decrypt_for_recipient
+    from .crypto_core import (
+        EncryptedPackage,
+        Keypair,
+        _resolve_passphrase,
+        decrypt_for_recipient,
+        is_encrypted_keypair_file,
+        verify_encrypted_package_signature,
+    )
 except ImportError:
     from audit_logger import AuditLogger, BLOB_EXTENSION, GENESIS_HASH, HASH_VERSION
-    from crypto_core import EncryptedPackage, Keypair, decrypt_for_recipient
+    from crypto_core import (
+        EncryptedPackage,
+        Keypair,
+        _resolve_passphrase,
+        decrypt_for_recipient,
+        is_encrypted_keypair_file,
+        verify_encrypted_package_signature,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -149,32 +163,56 @@ def decrypt_and_verify_blob(
     blob_path: Path,
     analyst_private_key_bytes: bytes,
     expected_prev_hash: Optional[str] = None,
+    analyst_classical_kem_private_key_bytes: Optional[bytes] = None,
+    expected_key_id: Optional[str] = None,
+    trusted_signer: Optional[Keypair] = None,
 ) -> Dict[str, Any]:
-    """Decrypt a .pqcblob and verify its internal hash chain.
+    """Decrypt a .pqcblob and verify its optional package signature + hash chain.
 
-    Parameters
-    ----------
-    blob_path : Path
-        Path to the `.pqcblob` file.
-    analyst_private_key_bytes : bytes
-        Recipient's KEM decryption private key (ML-KEM-768 or X25519).
-    expected_prev_hash : Optional[str]
-        If supplied, verifies that the first entry in this blob links from
-        this exact hash (used for cross-blob chain verification).
-        If None, verifies internal continuity starting from the batch's
-        `prev_chain_head` (or its first entry's `prev_hash`).
+    When `trusted_signer` is provided, verifies the Encrypt-then-Sign signature
+    against that exact signer key **before** attempting decryption.
     """
+    package_signature_status: Optional[bool] = None
+    package_mode: Optional[str] = None
+    package_key_id: Optional[str] = None
+
     try:
         blob_text = blob_path.read_text(encoding="utf-8")
         package = EncryptedPackage.from_json(blob_text)
-        batch_bytes = decrypt_for_recipient(package, analyst_private_key_bytes)
+        package_mode = package.mode
+        package_key_id = package.key_id
+
+        if trusted_signer is not None:
+            sig_ok = verify_encrypted_package_signature(package, trusted_signer=trusted_signer)
+            package_signature_status = sig_ok
+            if not sig_ok:
+                raise ValueError("Package signature missing or invalid for pinned --signer-pub")
+        elif package.signature_b64:
+            sig_ok = verify_encrypted_package_signature(package, trusted_signer=None)
+            package_signature_status = sig_ok
+            if not sig_ok:
+                raise ValueError("Package Encrypt-then-Sign signature verification failed")
+
+        if expected_key_id and package.key_id and package.key_id != expected_key_id:
+            raise ValueError(
+                f"Recipient key_id mismatch: blob expects {package.key_id}, got {expected_key_id}"
+            )
+
+        batch_bytes = decrypt_for_recipient(
+            package,
+            analyst_private_key_bytes,
+            recipient_classical_kem_private_key_bytes=analyst_classical_kem_private_key_bytes,
+        )
         batch = json.loads(batch_bytes.decode("utf-8"))
         if not isinstance(batch, dict):
             raise ValueError("Decrypted batch payload must be a JSON object")
     except Exception as exc:
         return {
             "blob": blob_path.name,
-            "error": f"Decryption failed: {exc}",
+            "error": f"Decryption/auth failed: {exc}",
+            "mode": package_mode,
+            "key_id": package_key_id,
+            "package_signed": package_signature_status,
             "created_at": "",
             "entry_count": 0,
             "first_id": None,
@@ -193,6 +231,9 @@ def decrypt_and_verify_blob(
         return {
             "blob": blob_path.name,
             "error": "Invalid batch format: entries is not a list",
+            "mode": package_mode,
+            "key_id": package_key_id,
+            "package_signed": package_signature_status,
             "created_at": batch.get("created_at", ""),
             "entry_count": 0,
             "first_id": None,
@@ -295,6 +336,9 @@ def decrypt_and_verify_blob(
 
     return {
         "blob": blob_path.name,
+        "mode": package_mode,
+        "key_id": package_key_id,
+        "package_signed": package_signature_status,
         "hash_version": hash_version,
         "created_at": batch.get("created_at", ""),
         "entry_count": len(entries_raw),
@@ -316,22 +360,31 @@ def find_blobs(blob_dir: Path) -> List[Path]:
     return sorted(blob_dir.glob(f"*{BLOB_EXTENSION}"))
 
 
-def verify_blob_chain(blob_dir: Path, keypair: Keypair) -> Dict[str, Any]:
-    """Decrypt all blobs and verify cross-blob hash-chain continuity.
-
-    Blobs are chained starting from GENESIS_HASH using each blob's
-    `prev_chain_head` and `chain_head` so multi-batch logs verify end-to-end.
-    """
+def verify_blob_chain(
+    blob_dir: Path,
+    keypair: Keypair,
+    trusted_signer: Optional[Keypair] = None,
+) -> Dict[str, Any]:
+    """Decrypt all blobs and verify optional package signatures + cross-blob chain."""
     blobs = find_blobs(blob_dir)
     if not blobs:
         return {"blobs": [], "cross_chain_valid": True, "error_count": 0}
 
     kem_priv = keypair.kem_private_bytes()
+    cl_kem_priv = keypair.classical_kem_private_bytes()
     decoded: List[Dict[str, Any]] = []
     for blob in blobs:
-        decoded.append(decrypt_and_verify_blob(blob, kem_priv, expected_prev_hash=None))
+        decoded.append(
+            decrypt_and_verify_blob(
+                blob,
+                kem_priv,
+                expected_prev_hash=None,
+                analyst_classical_kem_private_key_bytes=cl_kem_priv,
+                expected_key_id=keypair.key_id,
+                trusted_signer=trusted_signer,
+            )
+        )
 
-    # Order decryptable blobs by first_id (if available) then filename to verify chain order.
     ok_blobs = [b for b in decoded if not b.get("error")]
     err_blobs = [b for b in decoded if b.get("error")]
     ok_blobs.sort(
@@ -370,13 +423,15 @@ def verify_blob_chain(blob_dir: Path, keypair: Keypair) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # CLI mode
 # ---------------------------------------------------------------------------
-def cli_list(blob_dir: Path, keypair: Keypair) -> int:
+def cli_list(
+    blob_dir: Path, keypair: Keypair, trusted_signer: Optional[Keypair] = None
+) -> int:
     blobs = find_blobs(blob_dir)
     if not blobs:
         print(f"[INFO] No .pqcblob files found in {blob_dir}")
         return 0
 
-    summary = verify_blob_chain(blob_dir, keypair)
+    summary = verify_blob_chain(blob_dir, keypair, trusted_signer=trusted_signer)
     print(f"Found {len(blobs)} blob(s) in {blob_dir}:")
     for result in summary["blobs"]:
         if result.get("error"):
@@ -384,24 +439,35 @@ def cli_list(blob_dir: Path, keypair: Keypair) -> int:
         else:
             status = "VALID" if result["chain_valid"] else "TAMPERED"
             icon = VALID_ICON if result["chain_valid"] else TAMPERED_ICON
+            sig_tag = " [SIGNED]" if result.get("package_signed") is True else ""
+            mode_tag = f" [{result.get('mode')}]" if result.get("mode") else ""
             link_note = "" if result.get("cross_link_ok", True) else " (CHAIN LINK BROKEN)"
-            print(f"  {icon} {result['blob']} — {result['entry_count']} entries — {status}{link_note}")
+            print(
+                f"  {icon} {result['blob']} — {result['entry_count']} entries — "
+                f"{status}{mode_tag}{sig_tag}{link_note}"
+            )
     return 0 if summary["cross_chain_valid"] else 1
 
 
-def cli_verify(blob_dir: Path, keypair: Keypair) -> int:
+def cli_verify(
+    blob_dir: Path, keypair: Keypair, trusted_signer: Optional[Keypair] = None
+) -> int:
     blobs = find_blobs(blob_dir)
     if not blobs:
         print(f"[INFO] No .pqcblob files found in {blob_dir}")
         return 0
 
-    summary = verify_blob_chain(blob_dir, keypair)
+    summary = verify_blob_chain(blob_dir, keypair, trusted_signer=trusted_signer)
     for result in summary["blobs"]:
         if result.get("error"):
             print(f"[ERROR] {result['blob']}: {result['error']}")
             continue
 
-        print(f"Blob: {result['blob']} ({result['entry_count']} entries)")
+        sig_note = " | signed=OK" if result.get("package_signed") is True else ""
+        print(
+            f"Blob: {result['blob']} ({result['entry_count']} entries | "
+            f"mode={result.get('mode')}{sig_note})"
+        )
         for entry in result["entries"]:
             badge = entry["badge"]
             print(f"  {badge} id={entry['id']} ts={entry['timestamp']} type={entry['event_type']}")
@@ -415,7 +481,12 @@ def cli_verify(blob_dir: Path, keypair: Keypair) -> int:
     return 0 if summary["cross_chain_valid"] else 1
 
 
-def cli_show(blob_dir: Path, keypair: Keypair, blob_name: str) -> int:
+def cli_show(
+    blob_dir: Path,
+    keypair: Keypair,
+    blob_name: str,
+    trusted_signer: Optional[Keypair] = None,
+) -> int:
     blob_path = safe_blob_path(blob_dir, blob_name)
     if blob_path is None:
         print(f"[ERROR] Invalid blob name: {blob_name}")
@@ -424,7 +495,13 @@ def cli_show(blob_dir: Path, keypair: Keypair, blob_name: str) -> int:
         print(f"[ERROR] Blob not found: {blob_path}")
         return 1
 
-    result = decrypt_and_verify_blob(blob_path, keypair.kem_private_bytes())
+    result = decrypt_and_verify_blob(
+        blob_path,
+        keypair.kem_private_bytes(),
+        analyst_classical_kem_private_key_bytes=keypair.classical_kem_private_bytes(),
+        expected_key_id=keypair.key_id,
+        trusted_signer=trusted_signer,
+    )
     if result.get("error"):
         print(f"[ERROR] {result['error']}")
         return 1
@@ -432,6 +509,7 @@ def cli_show(blob_dir: Path, keypair: Keypair, blob_name: str) -> int:
     chain_head = result.get("chain_head")
     head_preview = f"{chain_head[:16]}..." if chain_head else "—"
     print(f"Blob: {result['blob']}")
+    print(f"Mode: {result.get('mode')} | Package signed: {result.get('package_signed')}")
     print(f"Created: {result['created_at']}")
     print(f"Entries: {result['entry_count']}")
     print(f"Chain head: {head_preview}")
@@ -598,6 +676,8 @@ function renderBlobList(blobs) {{
     const errLine = b.error ? `<span class="error-text">${{escapeHtml(b.error)}}</span>` : '';
     const linkWarn = (!b.error && b.cross_link_ok === false)
       ? `<span class="error-text">Cross-blob chain link broken</span>` : '';
+    const modeTag = b.mode ? ` &bull; ${{escapeHtml(b.mode)}}` : '';
+    const sigTag = b.package_signed === true ? ' &bull; SIGNED' : '';
     const head = b.chain_head ? escapeHtml(String(b.chain_head).slice(0, 12) + '...') : '—';
     return `
       <div class="entry entry-clickable" data-blob="${{escapeHtml(b.name)}}">
@@ -606,7 +686,7 @@ function renderBlobList(blobs) {{
         </span>
         <div class="entry-meta">
           <span class="entry-type">${{escapeHtml(b.name)}}</span>
-          <span class="entry-time">${{escapeHtml(b.entry_count)}} entries &bull; ${{escapeHtml(b.created_at || '—')}}</span>
+          <span class="entry-time">${{escapeHtml(b.entry_count)}} entries &bull; ${{escapeHtml(b.created_at || '—')}}${{modeTag}}${{sigTag}}</span>
           ${{errLine}}${{linkWarn}}
         </div>
         <span class="entry-hash">head: ${{head}}</span>
@@ -725,6 +805,7 @@ document.addEventListener('DOMContentLoaded', () => {{
 class ViewerRequestHandler(http.server.BaseHTTPRequestHandler):
     blob_dir: Path
     keypair: Keypair
+    trusted_signer: Optional[Keypair] = None
 
     def _send_security_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -796,13 +877,18 @@ class ViewerRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _serve_blob_list(self):
-        summary = verify_blob_chain(self.blob_dir, self.keypair)
+        summary = verify_blob_chain(
+            self.blob_dir, self.keypair, trusted_signer=self.trusted_signer
+        )
         results = []
         for result in summary["blobs"]:
             results.append(
                 {
                     "name": result["blob"],
                     "error": result.get("error"),
+                    "mode": result.get("mode"),
+                    "key_id": result.get("key_id"),
+                    "package_signed": result.get("package_signed"),
                     "chain_valid": result["chain_valid"],
                     "cross_link_ok": result.get("cross_link_ok", True),
                     "entry_count": result["entry_count"],
@@ -832,7 +918,13 @@ class ViewerRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Blob not found"})
             return
 
-        result = decrypt_and_verify_blob(blob_path, self.keypair.kem_private_bytes())
+        result = decrypt_and_verify_blob(
+            blob_path,
+            self.keypair.kem_private_bytes(),
+            analyst_classical_kem_private_key_bytes=self.keypair.classical_kem_private_bytes(),
+            expected_key_id=self.keypair.key_id,
+            trusted_signer=self.trusted_signer,
+        )
         if result.get("error"):
             self._send_json(500, {"error": result["error"]})
             return
@@ -841,6 +933,9 @@ class ViewerRequestHandler(http.server.BaseHTTPRequestHandler):
             200,
             {
                 "name": result["blob"],
+                "mode": result.get("mode"),
+                "key_id": result.get("key_id"),
+                "package_signed": result.get("package_signed"),
                 "chain_valid": result["chain_valid"],
                 "entry_count": result["entry_count"],
                 "created_at": result["created_at"],
@@ -861,15 +956,26 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def run_web_server(blob_dir: Path, keypair: Keypair, host: str = "127.0.0.1", port: int = 8080) -> None:
+def run_web_server(
+    blob_dir: Path,
+    keypair: Keypair,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    trusted_signer: Optional[Keypair] = None,
+) -> None:
     class Handler(ViewerRequestHandler):
-        blob_dir = blob_dir
-        keypair = keypair
+        pass
+
+    Handler.blob_dir = blob_dir
+    Handler.keypair = keypair
+    Handler.trusted_signer = trusted_signer
 
     server = ThreadedHTTPServer((host, port), Handler)
     print(f"[WEB] Zero-Trust Log Viewer running at http://{host}:{port}")
     print(f"[WEB] Serving blobs from: {blob_dir.resolve()}")
     print(f"[WEB] Analyst key: {keypair.algorithm} / {keypair.kem_algorithm} ({keypair.mode})")
+    if trusted_signer is not None:
+        print(f"[WEB] Pinned blob signer key_id: {trusted_signer.key_id}")
     print("[WEB] Press Ctrl+C to stop")
 
     def shutdown(signum, frame):
@@ -900,6 +1006,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Directory containing .pqcblob files (default: logs)")
     parser.add_argument("--key", required=True,
                         help="Analyst keypair JSON (with KEM private key for decryption)")
+    parser.add_argument("--passphrase-env", default=None,
+                        help="Env var holding passphrase if --key is encrypted at rest")
+    parser.add_argument("--signer-pub", default=None,
+                        help="Optional pinned sender public key bundle JSON to enforce signed blobs")
     parser.add_argument("--serve", action="store_true",
                         help="Start local web UI on http://127.0.0.1:8080")
     parser.add_argument("--host", default="127.0.0.1",
@@ -927,28 +1037,41 @@ def main(argv=None) -> int:
         return 1
 
     try:
-        keypair = Keypair.load(args.key)
-        # Validate that the keypair actually includes a KEM private key up front.
+        passphrase = _resolve_passphrase(
+            passphrase_env=args.passphrase_env,
+            prompt_decrypt=is_encrypted_keypair_file(args.key) and not args.passphrase_env,
+        )
+        keypair = Keypair.load(args.key, passphrase=passphrase)
         keypair.kem_private_bytes()
+        if keypair.mode == "HYBRID" and keypair.classical_kem_private_bytes() is None:
+            raise ValueError("HYBRID keypair missing classical X25519 KEM private key")
     except Exception as exc:
         print(f"[ERROR] Failed to load analyst KEM keypair: {exc}")
         return 1
+
+    trusted_signer: Optional[Keypair] = None
+    if args.signer_pub:
+        try:
+            trusted_signer = Keypair.load(args.signer_pub)
+        except Exception as exc:
+            print(f"[ERROR] Failed to load pinned --signer-pub key: {exc}")
+            return 1
 
     print(f"[VIEWER] Analyst key: {keypair.algorithm} / {keypair.kem_algorithm} ({keypair.mode})")
     print(f"[VIEWER] Blob directory: {blob_dir}")
 
     if args.serve:
-        run_web_server(blob_dir, keypair, args.host, args.port)
+        run_web_server(blob_dir, keypair, args.host, args.port, trusted_signer=trusted_signer)
         return 0
 
     command = args.command or "list"
 
     if command == "list":
-        return cli_list(blob_dir, keypair)
+        return cli_list(blob_dir, keypair, trusted_signer=trusted_signer)
     elif command == "verify":
-        return cli_verify(blob_dir, keypair)
+        return cli_verify(blob_dir, keypair, trusted_signer=trusted_signer)
     elif command == "show":
-        return cli_show(blob_dir, keypair, args.blob)
+        return cli_show(blob_dir, keypair, args.blob, trusted_signer=trusted_signer)
     else:
         print(f"[ERROR] Unknown command: {command}")
         return 1

@@ -140,18 +140,20 @@ td code { font-size: 0.8rem; }
     <h2>4. Install Dependencies</h2>
     <pre><code>pip install --upgrade pip
 pip install -r requirements.txt</code></pre>
-    <p style="font-size:0.85rem; color:#aaaaaa;">Dependencies: <code>cryptography</code>, <code>liboqs-python</code>, <code>opencv-python</code>, <code>mediapipe</code></p>
-    <p style="font-size:0.85rem; color:#aaaaaa;">If <code>liboqs-python</code> C-binaries are unavailable on Windows, <code>crypto_core.py</code> automatically falls back to X25519 / Ed25519.</p>
+    <p style="font-size:0.85rem; color:#aaaaaa;">Core dependency: <code>cryptography</code> (50.x+ includes native <code>ML-KEM-768</code> and <code>ML-DSA-65</code>). Optional: <code>opencv-python</code>, <code>mediapipe</code> (for <code>presence_guard.py</code>), and <code>liboqs-python</code> (legacy backend only).</p>
+    <p style="font-size:0.85rem; color:#aaaaaa;">Run <code>python doctor.py</code> to verify your active PQC backend (<code>HYBRID</code> by default: <code>X25519+ML-KEM-768</code> &amp; <code>Ed25519+ML-DSA-65</code>).</p>
   </div>
 
   <div class="card">
-    <h2>5. Quick Test — All Four Modules</h2>
+    <h2>5. Quick Test — All Modules</h2>
 
     <div class="step">
       <span class="step-num">a</span>
-      <div class="step-text"><strong>crypto_core.py</strong></div>
+      <div class="step-text"><strong>crypto_core.py</strong> (Hybrid PQC + optional Scrypt key encryption)</div>
     </div>
-    <pre><code>python crypto_core.py generate-keypair --out keys/dev_keypair.json --pub-out keys/dev_public.json
+    <pre><code>python doctor.py
+python crypto_core.py status
+python crypto_core.py generate-keypair --out keys/dev_keypair.json --pub-out keys/dev_public.json --encrypt-key
 mkdir artifacts\demo
 echo hello world &gt; artifacts\demo\file.txt
 python crypto_core.py sign-folder artifacts\demo --key keys/dev_keypair.json --out signatures\demo.sig
@@ -165,17 +167,17 @@ python crypto_core.py verify-folder artifacts\demo --sig signatures\demo.sig --p
 
     <div class="step">
       <span class="step-num">c</span>
-      <div class="step-text"><strong>audit_logger.py</strong></div>
+      <div class="step-text"><strong>audit_logger.py</strong> (canonical hash chain + Encrypt-then-Sign)</div>
     </div>
     <pre><code>python audit_logger.py log session_start "{\"token_id\": \"abc123\"}"
 python audit_logger.py verify
-python audit_logger.py batch --pub keys/dev_public.json --mock-sync</code></pre>
+python audit_logger.py batch --pub keys/dev_public.json --sign-key keys/dev_keypair.json --mock-sync</code></pre>
 
     <div class="step">
       <span class="step-num">d</span>
-      <div class="step-text"><strong>viewer_app.py</strong></div>
+      <div class="step-text"><strong>viewer_app.py</strong> (Zero-Trust read-only viewer)</div>
     </div>
-    <pre><code>python viewer_app.py --blob-dir logs --key keys/dev_keypair.json list
+    <pre><code>python viewer_app.py --blob-dir logs --key keys/dev_keypair.json --signer-pub keys/dev_public.json list
 python viewer_app.py --serve --blob-dir logs --key keys/dev_keypair.json</code></pre>
     <p style="font-size:0.85rem; color:#aaaaaa;">Web UI opens at <code>http://127.0.0.1:8080</code></p>
 
@@ -188,7 +190,7 @@ python viewer_app.py --serve --blob-dir logs --key keys/dev_keypair.json</code><
 
   <div class="warning">
     <h3>⚠️ Important Security Notes</h3>
-    <p>Dev keypairs in <code>keys/</code> are plaintext JSON — for development only. Production deployments must store private keys in hardware (TPM / FIDO2 / HSM). Never commit <code>keys/</code>, <code>logs/</code>, <code>.venv/</code>, or <code>*.db</code> to GitHub — they are covered by <code>.gitignore</code>.</p>
+    <p>Use <code>--encrypt-key</code> (Scrypt + AES-256-GCM) to protect private keys at rest locally. Production deployments should store private keys in hardware (TPM 2.0 / FIDO2 / HSM). Never commit <code>keys/</code>, <code>logs/</code>, <code>.venv/</code>, or <code>*.db</code> to GitHub — they are covered by <code>.gitignore</code>.</p>
   </div>
 
   <div class="footer">

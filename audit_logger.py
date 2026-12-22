@@ -34,9 +34,19 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 try:
-    from .crypto_core import Keypair, encrypt_for_recipient
+    from .crypto_core import (
+        Keypair,
+        _resolve_passphrase,
+        encrypt_for_recipient,
+        is_encrypted_keypair_file,
+    )
 except ImportError:
-    from crypto_core import Keypair, encrypt_for_recipient
+    from crypto_core import (
+        Keypair,
+        _resolve_passphrase,
+        encrypt_for_recipient,
+        is_encrypted_keypair_file,
+    )
 
 GENESIS_HASH = "0" * 64
 HASH_VERSION = 2
@@ -403,6 +413,9 @@ class AuditLogger:
         blob_name: Optional[str] = None,
         sync_adapter: Optional[CloudSyncAdapter] = None,
         mode: Optional[str] = None,
+        recipient_classical_kem_public_key_bytes: Optional[bytes] = None,
+        recipient_key_id: Optional[str] = None,
+        signer: Optional[Keypair] = None,
     ) -> Optional[Path]:
         """Collect unencrypted pending entries, encrypt them as a batch, write a
         .pqcblob, record its path, mark entries as encrypted, and optionally
@@ -442,9 +455,14 @@ class AuditLogger:
                 batch, sort_keys=True, separators=(",", ":")
             ).encode("utf-8")
 
-            # Encrypt with ML-KEM-768 (or X25519) + HKDF-SHA256 + AES-256-GCM.
+            # Encrypt with Hybrid X25519+ML-KEM-768 (or PQC / X25519) + HKDF-SHA256 + AES-256-GCM.
             package = encrypt_for_recipient(
-                batch_bytes, recipient_public_key_bytes, mode=mode
+                batch_bytes,
+                recipient_public_key_bytes,
+                mode=mode,
+                recipient_classical_kem_public_key_bytes=recipient_classical_kem_public_key_bytes,
+                recipient_key_id=recipient_key_id,
+                signer=signer,
             )
 
             if blob_name is None:
@@ -456,7 +474,11 @@ class AuditLogger:
 
             blob_path = self.log_dir / blob_name
             blob_path.write_text(package.to_json(), encoding="utf-8")
-            print(f"[AUDIT] Encrypted batch of {len(pending)} entry(ies) -> {blob_path}")
+            signed_tag = " (signed)" if signer is not None else ""
+            print(
+                f"[AUDIT] Encrypted batch of {len(pending)} entry(ies) "
+                f"[{package.mode}]{signed_tag} -> {blob_path}"
+            )
 
             # Mark entries encrypted and persist blob_path so failed uploads can be retried.
             conn = self._connect()
@@ -522,6 +544,9 @@ class AuditLogger:
         batch_size: Optional[int] = 50,
         sync_adapter: Optional[CloudSyncAdapter] = None,
         mode: Optional[str] = None,
+        recipient_classical_kem_public_key_bytes: Optional[bytes] = None,
+        recipient_key_id: Optional[str] = None,
+        signer: Optional[Keypair] = None,
     ) -> threading.Thread:
         """Start a daemon thread that calls batch_and_encrypt every interval.
 
@@ -541,6 +566,9 @@ class AuditLogger:
                         batch_size=batch_size,
                         sync_adapter=sync_adapter,
                         mode=mode,
+                        recipient_classical_kem_public_key_bytes=recipient_classical_kem_public_key_bytes,
+                        recipient_key_id=recipient_key_id,
+                        signer=signer,
                     )
                 except Exception as exc:  # keep thread alive
                     print(f"[AUDIT] Background batcher error: {exc}")
@@ -580,6 +608,16 @@ def build_parser():
         "--pub",
         required=True,
         help="Recipient public key bundle JSON (with KEM public key, from crypto_core)",
+    )
+    p_batch.add_argument(
+        "--sign-key",
+        default=None,
+        help="Optional sender signing keypair JSON for Encrypt-then-Sign blob authentication",
+    )
+    p_batch.add_argument(
+        "--sign-passphrase-env",
+        default=None,
+        help="Env var holding passphrase if --sign-key is encrypted",
     )
     p_batch.add_argument("--batch-size", type=int, default=None)
     p_batch.add_argument("--mock-sync", action="store_true", help="Also upload via LocalMockSync")
@@ -630,6 +668,15 @@ def _cmd_verify(args):
 def _cmd_batch(args):
     kp = Keypair.load(args.pub)
     kem_pub = kp.kem_public_bytes()
+    signer: Optional[Keypair] = None
+    if args.sign_key:
+        passphrase = _resolve_passphrase(
+            passphrase_env=args.sign_passphrase_env,
+            prompt_decrypt=is_encrypted_keypair_file(args.sign_key)
+            and not args.sign_passphrase_env,
+        )
+        signer = Keypair.load(args.sign_key, passphrase=passphrase)
+
     logger = AuditLogger(log_dir=args.log_dir)
     try:
         adapter = (
@@ -642,6 +689,9 @@ def _cmd_batch(args):
             batch_size=args.batch_size,
             sync_adapter=adapter,
             mode=kp.mode,
+            recipient_classical_kem_public_key_bytes=kp.classical_kem_public_bytes(),
+            recipient_key_id=kp.key_id,
+            signer=signer,
         )
     finally:
         logger.close()
