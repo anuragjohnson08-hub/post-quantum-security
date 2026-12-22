@@ -24,8 +24,10 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import sys
 import threading
+import uuid
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,9 +39,22 @@ except ImportError:
     from crypto_core import Keypair, encrypt_for_recipient
 
 GENESIS_HASH = "0" * 64
+HASH_VERSION = 2
 DB_NAME = "audit_cache.db"
 BLOB_PREFIX = "batch_"
 BLOB_EXTENSION = ".pqcblob"
+
+
+def _chmod_owner_only(path: Path) -> None:
+    """Best-effort chmod 0600 for local audit cache DB on POSIX systems."""
+    try:
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        pass
+
+
+def _is_safe_blob_name(name: str) -> bool:
+    return bool(name) and ".." not in name and "/" not in name and "\\" not in name and "\x00" not in name
 
 LOGGING_TABLE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS audit_entries (
@@ -109,7 +124,7 @@ class LocalMockSync(CloudSyncAdapter):
 
     def upload(self, blob_path: str | Path) -> bool:
         blob_path = Path(blob_path)
-        if not blob_path.exists():
+        if not blob_path.exists() or not _is_safe_blob_name(blob_path.name):
             return False
         dest = self.mock_cloud_dir / blob_path.name
         dest.write_bytes(blob_path.read_bytes())
@@ -117,7 +132,12 @@ class LocalMockSync(CloudSyncAdapter):
         return True
 
     def download(self, blob_name: str) -> Optional[bytes]:
-        dest = self.mock_cloud_dir / blob_name
+        if not _is_safe_blob_name(blob_name):
+            return None
+        base = self.mock_cloud_dir.resolve()
+        dest = (self.mock_cloud_dir / blob_name).resolve()
+        if not dest.is_relative_to(base):
+            return None
         if dest.exists():
             return dest.read_bytes()
         return None
@@ -157,6 +177,7 @@ class AuditLogger:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.commit()
+        _chmod_owner_only(self.db_path)
 
     def close(self) -> None:
         with self._lock:
@@ -178,17 +199,32 @@ class AuditLogger:
         return json.dumps(event, sort_keys=True, separators=(",", ":"))
 
     @staticmethod
-    def compute_entry_hash(prev_hash: str, timestamp: str, event_json: str) -> str:
-        payload = prev_hash + timestamp + event_json
+    def compute_entry_hash(
+        prev_hash: str,
+        timestamp: str,
+        event_json: str,
+        event_type: str = "",
+        hash_version: int = HASH_VERSION,
+    ) -> str:
+        if hash_version == 1:
+            payload = prev_hash + timestamp + event_json
+        else:
+            payload = json.dumps(
+                [prev_hash, timestamp, event_type, event_json],
+                separators=(",", ":"),
+            )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
-    def _get_last_hash(self) -> str:
+    def _get_last_hash_unlocked(self) -> str:
         conn = self._connect()
-        with self._lock:
-            row = conn.execute(
-                "SELECT entry_hash FROM audit_entries ORDER BY id DESC LIMIT 1"
-            ).fetchone()
+        row = conn.execute(
+            "SELECT entry_hash FROM audit_entries ORDER BY id DESC LIMIT 1"
+        ).fetchone()
         return row["entry_hash"] if row else GENESIS_HASH
+
+    def _get_last_hash(self) -> str:
+        with self._lock:
+            return self._get_last_hash_unlocked()
 
     # ------------------------------------------------------------------
     # Logging
@@ -199,19 +235,26 @@ class AuditLogger:
         event: Dict[str, Any],
         timestamp: Optional[str] = None,
     ) -> int:
-        """Append a new event to the hash-chained SQLite cache.
+        """Append a new event atomically to the hash-chained SQLite cache.
 
         Returns the new row id.
         """
+        if not isinstance(event_type, str) or not event_type:
+            raise ValueError("event_type must be a non-empty string")
+        if not isinstance(event, dict):
+            raise ValueError("event must be a JSON object (dict)")
         if timestamp is None:
             timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         event_json = self._canonical_event(event)
-        prev_hash = self._get_last_hash()
-        entry_hash = self.compute_entry_hash(prev_hash, timestamp, event_json)
+        created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         conn = self._connect()
         with self._lock:
+            prev_hash = self._get_last_hash_unlocked()
+            entry_hash = self.compute_entry_hash(
+                prev_hash, timestamp, event_json, event_type=event_type
+            )
             cur = conn.execute(
                 """
                 INSERT INTO audit_entries
@@ -219,8 +262,7 @@ class AuditLogger:
                  encrypted, synced, blob_path, created_at)
                 VALUES (?, ?, ?, ?, ?, 0, 0, NULL, ?)
                 """,
-                (timestamp, event_type, event_json, prev_hash, entry_hash,
-                 datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+                (timestamp, event_type, event_json, prev_hash, entry_hash, created_at),
             )
             conn.commit()
             entry_id = cur.lastrowid
@@ -266,7 +308,7 @@ class AuditLogger:
             created_at=row["created_at"],
         )
 
-    def verify_chain(self) -> Dict[str, Any]:
+    def verify_chain(self, hash_version: int = HASH_VERSION) -> Dict[str, Any]:
         """Verify the full SHA-256 hash chain.
 
         Returns a dict with:
@@ -282,7 +324,11 @@ class AuditLogger:
 
         for entry in entries:
             expected = self.compute_entry_hash(
-                entry.prev_hash, entry.timestamp, entry.event_json
+                entry.prev_hash,
+                entry.timestamp,
+                entry.event_json,
+                event_type=entry.event_type,
+                hash_version=hash_version,
             )
             hash_ok = expected == entry.entry_hash
             chain_ok = entry.prev_hash == prev_hash
@@ -318,24 +364,33 @@ class AuditLogger:
     # ------------------------------------------------------------------
     # Batching + encryption
     # ------------------------------------------------------------------
-    def get_pending(self, limit: Optional[int] = None) -> List[LogEntry]:
-        """Return unencrypted, unsynced entries, oldest first."""
+    def get_pending(
+        self,
+        limit: Optional[int] = None,
+        include_encrypted: bool = False,
+    ) -> List[LogEntry]:
+        """Return unencrypted (and unsynced) entries, oldest first.
+
+        Set `include_encrypted=True` to include entries that were encrypted into
+        a local blob whose upload has not yet succeeded.
+        """
+        where = "synced = 0" if include_encrypted else "encrypted = 0 AND synced = 0"
         conn = self._connect()
         with self._lock:
             if limit is not None:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM audit_entries
-                    WHERE synced = 0
+                    WHERE {where}
                     ORDER BY id ASC LIMIT ?
                     """,
                     (limit,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM audit_entries
-                    WHERE synced = 0
+                    WHERE {where}
                     ORDER BY id ASC
                     """
                 ).fetchall()
@@ -347,64 +402,77 @@ class AuditLogger:
         batch_size: Optional[int] = None,
         blob_name: Optional[str] = None,
         sync_adapter: Optional[CloudSyncAdapter] = None,
+        mode: Optional[str] = None,
     ) -> Optional[Path]:
-        """Collect pending entries, encrypt them as a batch, write a .pqcblob,
-        mark entries as encrypted, and optionally upload via sync_adapter.
+        """Collect unencrypted pending entries, encrypt them as a batch, write a
+        .pqcblob, record its path, mark entries as encrypted, and optionally
+        upload via sync_adapter.
 
         Returns the blob path, or None if nothing pending.
         """
-        pending = self.get_pending(limit=batch_size)
-        if not pending:
-            print("[AUDIT] No pending entries to batch.")
-            return None
-
-        # Build batch payload.
-        batch = {
-            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "entry_count": len(pending),
-            "entries": [
-                {
-                    "id": e.id,
-                    "timestamp": e.timestamp,
-                    "event_type": e.event_type,
-                    "event_json": e.event_json,
-                    "prev_hash": e.prev_hash,
-                    "entry_hash": e.entry_hash,
-                }
-                for e in pending
-            ],
-            "chain_head": pending[-1].entry_hash,
-        }
-        batch_bytes = json.dumps(
-            batch, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-
-        # Encrypt with ML-KEM-768 + AES-256-GCM via crypto_core.
-        package = encrypt_for_recipient(batch_bytes, recipient_public_key_bytes)
-
-        if blob_name is None:
-            ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-            blob_name = f"{BLOB_PREFIX}{ts}_{len(pending)}{BLOB_EXTENSION}"
-        blob_path = self.log_dir / blob_name
-        blob_path.write_text(package.to_json(), encoding="utf-8")
-        print(f"[AUDIT] Encrypted batch of {len(pending)} entry(ies) -> {blob_path}")
-
-        # Mark entries encrypted.
-        conn = self._connect()
         with self._lock:
+            pending = self.get_pending(limit=batch_size)
+            if not pending:
+                print("[AUDIT] No pending entries to batch.")
+                return None
+
+            # Build batch payload with cross-blob chain linkage metadata.
+            now = datetime.now(timezone.utc)
+            batch = {
+                "hash_version": HASH_VERSION,
+                "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "entry_count": len(pending),
+                "first_id": pending[0].id,
+                "last_id": pending[-1].id,
+                "prev_chain_head": pending[0].prev_hash,
+                "entries": [
+                    {
+                        "id": e.id,
+                        "timestamp": e.timestamp,
+                        "event_type": e.event_type,
+                        "event_json": e.event_json,
+                        "prev_hash": e.prev_hash,
+                        "entry_hash": e.entry_hash,
+                    }
+                    for e in pending
+                ],
+                "chain_head": pending[-1].entry_hash,
+            }
+            batch_bytes = json.dumps(
+                batch, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+
+            # Encrypt with ML-KEM-768 (or X25519) + HKDF-SHA256 + AES-256-GCM.
+            package = encrypt_for_recipient(
+                batch_bytes, recipient_public_key_bytes, mode=mode
+            )
+
+            if blob_name is None:
+                ts = now.strftime("%Y%m%d_%H%M%S_%f")
+                suffix = uuid.uuid4().hex[:6]
+                blob_name = f"{BLOB_PREFIX}{ts}_{len(pending)}_{suffix}{BLOB_EXTENSION}"
+            elif not _is_safe_blob_name(blob_name):
+                raise ValueError(f"Invalid blob name: {blob_name!r}")
+
+            blob_path = self.log_dir / blob_name
+            blob_path.write_text(package.to_json(), encoding="utf-8")
+            print(f"[AUDIT] Encrypted batch of {len(pending)} entry(ies) -> {blob_path}")
+
+            # Mark entries encrypted and persist blob_path so failed uploads can be retried.
+            conn = self._connect()
             conn.executemany(
-                "UPDATE audit_entries SET encrypted = 1 WHERE id = ?",
-                [(e.id,) for e in pending],
+                "UPDATE audit_entries SET encrypted = 1, blob_path = ? WHERE id = ?",
+                [(str(blob_path), e.id) for e in pending],
             )
             conn.commit()
 
-        # Optional cloud sync.
+        # Optional cloud sync (outside DB write lock for responsiveness).
         if sync_adapter is not None:
             if sync_adapter.upload(blob_path):
                 with self._lock:
                     conn.executemany(
-                        "UPDATE audit_entries SET synced = 1, blob_path = ? WHERE id = ?",
-                        [(str(blob_path), e.id) for e in pending],
+                        "UPDATE audit_entries SET synced = 1 WHERE id = ?",
+                        [(e.id,) for e in pending],
                     )
                     conn.commit()
                 print(
@@ -417,6 +485,33 @@ class AuditLogger:
 
         return blob_path
 
+    def sync_pending_blobs(self, sync_adapter: CloudSyncAdapter) -> int:
+        """Retry uploading encrypted-but-unsynced local .pqcblob files.
+
+        Returns the number of blobs successfully uploaded.
+        """
+        conn = self._connect()
+        with self._lock:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT blob_path FROM audit_entries
+                WHERE encrypted = 1 AND synced = 0 AND blob_path IS NOT NULL
+                """
+            ).fetchall()
+
+        uploaded = 0
+        for row in rows:
+            blob_path = Path(row["blob_path"])
+            if blob_path.exists() and sync_adapter.upload(blob_path):
+                with self._lock:
+                    conn.execute(
+                        "UPDATE audit_entries SET synced = 1 WHERE blob_path = ?",
+                        (row["blob_path"],),
+                    )
+                    conn.commit()
+                uploaded += 1
+        return uploaded
+
     # ------------------------------------------------------------------
     # Background batcher (optional)
     # ------------------------------------------------------------------
@@ -426,6 +521,7 @@ class AuditLogger:
         interval_seconds: float = 30.0,
         batch_size: Optional[int] = 50,
         sync_adapter: Optional[CloudSyncAdapter] = None,
+        mode: Optional[str] = None,
     ) -> threading.Thread:
         """Start a daemon thread that calls batch_and_encrypt every interval.
 
@@ -444,6 +540,7 @@ class AuditLogger:
                         recipient_public_key_bytes,
                         batch_size=batch_size,
                         sync_adapter=sync_adapter,
+                        mode=mode,
                     )
                 except Exception as exc:  # keep thread alive
                     print(f"[AUDIT] Background batcher error: {exc}")
@@ -463,6 +560,11 @@ def build_parser():
     parser = argparse.ArgumentParser(
         description="Encrypted, tamper-proof audit logger."
     )
+    parser.add_argument(
+        "--log-dir",
+        default="logs",
+        help="Directory for SQLite cache and .pqcblob files (default: logs)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_log = sub.add_parser("log", help="Log a test event")
@@ -474,10 +576,17 @@ def build_parser():
     p_verify.set_defaults(func=_cmd_verify)
 
     p_batch = sub.add_parser("batch", help="Batch + encrypt pending entries")
-    p_batch.add_argument("--pub", required=True, help="Recipient public key JSON (from crypto_core)")
+    p_batch.add_argument(
+        "--pub",
+        required=True,
+        help="Recipient public key bundle JSON (with KEM public key, from crypto_core)",
+    )
     p_batch.add_argument("--batch-size", type=int, default=None)
     p_batch.add_argument("--mock-sync", action="store_true", help="Also upload via LocalMockSync")
     p_batch.set_defaults(func=_cmd_batch)
+
+    p_sync = sub.add_parser("sync", help="Retry uploading encrypted unsynced blobs via LocalMockSync")
+    p_sync.set_defaults(func=_cmd_sync)
 
     p_entries = sub.add_parser("entries", help="List recent entries")
     p_entries.add_argument("--limit", type=int, default=20)
@@ -489,11 +598,11 @@ def build_parser():
 def _cmd_log(args):
     event_str = args.event_json
     if event_str.startswith("@"):
-        event = json.loads(Path(event_str[1:]).read_text())
+        event = json.loads(Path(event_str[1:]).read_text(encoding="utf-8"))
     else:
         event = json.loads(event_str)
 
-    logger = AuditLogger()
+    logger = AuditLogger(log_dir=args.log_dir)
     try:
         logger.log_event(args.event_type, event)
     finally:
@@ -502,7 +611,7 @@ def _cmd_log(args):
 
 
 def _cmd_verify(args):
-    logger = AuditLogger()
+    logger = AuditLogger(log_dir=args.log_dir)
     try:
         result = logger.verify_chain()
     finally:
@@ -520,21 +629,38 @@ def _cmd_verify(args):
 
 def _cmd_batch(args):
     kp = Keypair.load(args.pub)
-    logger = AuditLogger()
+    kem_pub = kp.kem_public_bytes()
+    logger = AuditLogger(log_dir=args.log_dir)
     try:
-        adapter = LocalMockSync() if args.mock_sync else None
+        adapter = (
+            LocalMockSync(Path(args.log_dir) / "mock_cloud")
+            if args.mock_sync
+            else None
+        )
         logger.batch_and_encrypt(
-            kp.public_bytes(),
+            kem_pub,
             batch_size=args.batch_size,
             sync_adapter=adapter,
+            mode=kp.mode,
         )
     finally:
         logger.close()
     return 0
 
 
+def _cmd_sync(args):
+    logger = AuditLogger(log_dir=args.log_dir)
+    try:
+        adapter = LocalMockSync(Path(args.log_dir) / "mock_cloud")
+        count = logger.sync_pending_blobs(adapter)
+        print(f"[AUDIT] Uploaded {count} pending blob(s).")
+    finally:
+        logger.close()
+    return 0
+
+
 def _cmd_entries(args):
-    logger = AuditLogger()
+    logger = AuditLogger(log_dir=args.log_dir)
     try:
         entries = logger.get_all_entries()
     finally:
@@ -550,7 +676,11 @@ def _cmd_entries(args):
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

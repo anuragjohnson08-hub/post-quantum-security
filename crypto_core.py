@@ -33,11 +33,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import getpass
 import hashlib
 import json
 import os
 import platform
+import stat
 import sys
 import time
 import uuid
@@ -46,9 +48,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from cryptography.exceptions import InvalidSignature as _CryptoInvalidSignature
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 # ---------------------------------------------------------------------------
 # Optional PQC backend (liboqs-python / Open Quantum Safe)
@@ -101,7 +104,20 @@ def _b64e(b: bytes) -> str:
 
 
 def _b64d(s: str) -> bytes:
-    return base64.b64decode(s.encode("ascii"))
+    if not isinstance(s, str):
+        raise ValueError("Base64 value must be a string")
+    try:
+        return base64.b64decode(s.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError, UnicodeEncodeError) as exc:
+        raise ValueError(f"Invalid base64 data: {exc}") from exc
+
+
+def _chmod_owner_only(path: Path) -> None:
+    """Best-effort chmod 0600 for private key files on POSIX systems."""
+    try:
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        pass
 
 
 def _iso_now() -> str:
@@ -113,40 +129,80 @@ def _canonical_json(obj: Any) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# Keypair container
+# Keypair container (signing + KEM)
 # ---------------------------------------------------------------------------
 @dataclass
 class Keypair:
     algorithm: str
     mode: str
     public_key_b64: str
-    private_key_b64: str
+    private_key_b64: Optional[str]
     created_at: str
+    kem_algorithm: Optional[str] = None
+    kem_public_key_b64: Optional[str] = None
+    kem_private_key_b64: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        data: Dict[str, Any] = {
             "algorithm": self.algorithm,
             "mode": self.mode,
             "public_key_b64": self.public_key_b64,
             "private_key_b64": self.private_key_b64,
             "created_at": self.created_at,
         }
+        if self.kem_algorithm is not None:
+            data["kem_algorithm"] = self.kem_algorithm
+        if self.kem_public_key_b64 is not None:
+            data["kem_public_key_b64"] = self.kem_public_key_b64
+        if self.kem_private_key_b64 is not None:
+            data["kem_private_key_b64"] = self.kem_private_key_b64
+        return data
+
+    def to_public_dict(self) -> Dict[str, Any]:
+        """Return a shareable dict containing ONLY public keys (no secrets)."""
+        data: Dict[str, Any] = {
+            "algorithm": self.algorithm,
+            "mode": self.mode,
+            "public_key_b64": self.public_key_b64,
+            "created_at": self.created_at,
+        }
+        if self.kem_algorithm is not None:
+            data["kem_algorithm"] = self.kem_algorithm
+        if self.kem_public_key_b64 is not None:
+            data["kem_public_key_b64"] = self.kem_public_key_b64
+        return data
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Keypair":
+        if not isinstance(d, dict):
+            raise ValueError("Keypair JSON must be an object")
         return cls(
             algorithm=d["algorithm"],
             mode=d["mode"],
             public_key_b64=d["public_key_b64"],
-            private_key_b64=d["private_key_b64"],
+            private_key_b64=d.get("private_key_b64"),
             created_at=d.get("created_at", _iso_now()),
+            kem_algorithm=d.get("kem_algorithm"),
+            kem_public_key_b64=d.get("kem_public_key_b64"),
+            kem_private_key_b64=d.get("kem_private_key_b64"),
         )
 
     def save(self, path: str | Path) -> None:
         path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
-        print(DEV_WARNING)
+        if self.private_key_b64 or self.kem_private_key_b64:
+            _chmod_owner_only(path)
+            print(DEV_WARNING, file=sys.stderr)
         print(f"Keypair written to: {path.resolve()}")
+
+    def save_public(self, path: str | Path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(self.to_public_dict(), indent=2) + "\n", encoding="utf-8"
+        )
+        print(f"Public key bundle written to: {path.resolve()}")
 
     @classmethod
     def load(cls, path: str | Path) -> "Keypair":
@@ -159,7 +215,27 @@ class Keypair:
         return _b64d(self.public_key_b64)
 
     def private_bytes(self) -> bytes:
+        if not self.private_key_b64:
+            raise ValueError("Keypair does not contain a signing private key")
         return _b64d(self.private_key_b64)
+
+    def kem_public_bytes(self) -> bytes:
+        if not self.kem_public_key_b64:
+            raise ValueError(
+                "Keypair does not contain a KEM encryption public key. "
+                "Signing keys (Ed25519 / ML-DSA-65) cannot be used for encryption. "
+                "Regenerate with 'crypto_core.py generate-keypair'."
+            )
+        return _b64d(self.kem_public_key_b64)
+
+    def kem_private_bytes(self) -> bytes:
+        if not self.kem_private_key_b64:
+            raise ValueError(
+                "Keypair does not contain a KEM decryption private key. "
+                "Signing keys (Ed25519 / ML-DSA-65) cannot be used for decryption. "
+                "Regenerate with 'crypto_core.py generate-keypair'."
+            )
+        return _b64d(self.kem_private_key_b64)
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +254,19 @@ def _generate_pqc_signing_keypair() -> Optional[Tuple[bytes, bytes]]:
         return None
 
 
+def _generate_pqc_kem_keypair() -> Optional[Tuple[bytes, bytes]]:
+    """ML-KEM-768 keypair via liboqs-python. Returns None if unavailable."""
+    if not _LIBOQS_AVAILABLE:
+        return None
+    try:
+        kem = oqs.KeyEncapsulation(KEM_ALG_PQC)
+        pub = kem.generate_keypair()
+        sk = kem.export_secret_key()
+        return pub, sk
+    except Exception:
+        return None
+
+
 def _generate_fallback_signing_keypair(system_entropy: bytes = b"") -> Tuple[bytes, bytes]:
     """Ed25519 keypair via `cryptography`.
 
@@ -189,6 +278,25 @@ def _generate_fallback_signing_keypair(system_entropy: bytes = b"") -> Tuple[byt
         entropy = hashlib.sha256(system_entropy + entropy).digest()
     # Derive the Ed25519 private key from the entropy mix.
     priv = ed25519.Ed25519PrivateKey.from_private_bytes(entropy)
+    pub = priv.public_key()
+    pub_bytes = pub.public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    sk = priv.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    return pub_bytes, sk
+
+
+def _generate_fallback_kem_keypair(system_entropy: bytes = b"") -> Tuple[bytes, bytes]:
+    """X25519 keypair via `cryptography` for encryption/key encapsulation."""
+    entropy = os.urandom(32)
+    if system_entropy:
+        entropy = hashlib.sha256(b"kem|" + system_entropy + entropy).digest()
+    priv = x25519.X25519PrivateKey.from_private_bytes(entropy)
     pub = priv.public_key()
     pub_bytes = pub.public_bytes(
         encoding=serialization.Encoding.Raw,
@@ -240,41 +348,62 @@ def generate_keypair(
     force_fallback: bool = False,
     system_entropy: bool = False,
 ) -> Keypair:
-    """Generate a signing keypair.
+    """Generate a dual signing + KEM keypair bundle.
+
+    Generates:
+    - Signing keys: ML-DSA-65 (PQC) or Ed25519 (classical fallback)
+    - KEM encryption keys: ML-KEM-768 (PQC) or X25519 (classical fallback)
 
     Parameters
     ----------
     sig_algorithm : str
         SIG_ALG_PQC or SIG_ALG_FALLBACK. If PQC is requested but liboqs is
-        missing, the function silently falls back to Ed25519.
+        missing, falls back to Ed25519 + X25519 with an explicit stderr warning.
     force_fallback : bool
-        If True, skip liboqs and use Ed25519 even when available.
+        If True, skip liboqs and use Ed25519 + X25519 even when available.
     system_entropy : bool
         If True, mix system-specific identifiers (hostname, MAC, processor,
-        user) into the key generation entropy. The key remains cryptographically
-        strong because system data is combined with CSPRNG randomness.
+        user) into the key generation entropy alongside os.urandom().
     """
     mode = MODE_FALLBACK if force_fallback else crypto_mode()
-
     sys_ent = gather_system_entropy() if system_entropy else b""
 
     if sig_algorithm == SIG_ALG_FALLBACK or force_fallback:
         mode = MODE_FALLBACK
         algorithm = SIG_ALG_FALLBACK
+        kem_algorithm = KEM_ALG_FALLBACK
         pub, sk = _generate_fallback_signing_keypair(sys_ent)
+        kem_pub, kem_sk = _generate_fallback_kem_keypair(sys_ent)
     elif mode == MODE_PQC:
-        result = _generate_pqc_signing_keypair()
-        if result is None:
+        sig_result = _generate_pqc_signing_keypair()
+        kem_result = _generate_pqc_kem_keypair() if sig_result is not None else None
+        if sig_result is None or kem_result is None:
+            print(
+                "[WARNING] liboqs PQC key generation unavailable; falling back to "
+                f"{SIG_ALG_FALLBACK} + {KEM_ALG_FALLBACK} ({MODE_FALLBACK}).",
+                file=sys.stderr,
+            )
             mode = MODE_FALLBACK
             algorithm = SIG_ALG_FALLBACK
+            kem_algorithm = KEM_ALG_FALLBACK
             pub, sk = _generate_fallback_signing_keypair(sys_ent)
+            kem_pub, kem_sk = _generate_fallback_kem_keypair(sys_ent)
         else:
             algorithm = SIG_ALG_PQC
-            pub, sk = result
+            kem_algorithm = KEM_ALG_PQC
+            pub, sk = sig_result
+            kem_pub, kem_sk = kem_result
     else:
+        print(
+            "[WARNING] liboqs-python not installed; falling back to "
+            f"{SIG_ALG_FALLBACK} + {KEM_ALG_FALLBACK} ({MODE_FALLBACK}).",
+            file=sys.stderr,
+        )
         mode = MODE_FALLBACK
         algorithm = SIG_ALG_FALLBACK
+        kem_algorithm = KEM_ALG_FALLBACK
         pub, sk = _generate_fallback_signing_keypair(sys_ent)
+        kem_pub, kem_sk = _generate_fallback_kem_keypair(sys_ent)
 
     return Keypair(
         algorithm=algorithm,
@@ -282,6 +411,9 @@ def generate_keypair(
         public_key_b64=_b64e(pub),
         private_key_b64=_b64e(sk),
         created_at=_iso_now(),
+        kem_algorithm=kem_algorithm,
+        kem_public_key_b64=_b64e(kem_pub),
+        kem_private_key_b64=_b64e(kem_sk),
     )
 
 
@@ -307,9 +439,15 @@ def _fallback_sign(private_key_bytes: bytes, data: bytes) -> bytes:
 def sign_data(private_key_bytes: bytes, data: bytes, mode: str) -> bytes:
     if mode == MODE_PQC:
         result = _pqc_sign(private_key_bytes, data)
-        if result is not None:
-            return result
-    return _fallback_sign(private_key_bytes, data)
+        if result is None:
+            raise RuntimeError(
+                f"PQC signing ({SIG_ALG_PQC}) failed or liboqs-python is unavailable. "
+                "Refusing to downgrade silently."
+            )
+        return result
+    if mode == MODE_FALLBACK:
+        return _fallback_sign(private_key_bytes, data)
+    raise ValueError(f"Unsupported crypto mode: {mode!r}")
 
 
 def _pqc_verify(
@@ -340,9 +478,15 @@ def verify_signature(
 ) -> bool:
     if mode == MODE_PQC:
         result = _pqc_verify(public_key_bytes, data, signature)
-        if result is not None:
-            return result
-    return _fallback_verify(public_key_bytes, data, signature)
+        if result is None:
+            raise RuntimeError(
+                f"PQC verification ({SIG_ALG_PQC}) failed or liboqs-python is unavailable. "
+                "Refusing to downgrade silently."
+            )
+        return result
+    if mode == MODE_FALLBACK:
+        return _fallback_verify(public_key_bytes, data, signature)
+    raise ValueError(f"Unsupported crypto mode: {mode!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -363,19 +507,18 @@ def _pqc_encapsulate(public_key_bytes: bytes) -> Optional[Tuple[bytes, bytes]]:
 def _fallback_encapsulate(public_key_bytes: bytes) -> Tuple[bytes, bytes]:
     """X25519 DH-based KEM-like encapsulation.
 
-    Returns (ephemeral_public_key, derived_shared_secret).
+    Returns (ephemeral_public_key, raw_shared_secret).
     The caller must send the ephemeral public key to the recipient.
+    Key separation is performed by `_derive_aes_key` via HKDF-SHA256.
     """
     recipient_pub = x25519.X25519PublicKey.from_public_bytes(public_key_bytes)
     ephemeral_priv = x25519.X25519PrivateKey.generate()
     shared = ephemeral_priv.exchange(recipient_pub)
-    # Key separation: hash the DH output to derive a symmetric key.
-    derived = hashlib.sha256(shared).digest()
     ephemeral_pub = ephemeral_priv.public_key().public_bytes(
         encoding=serialization.Encoding.Raw,
         format=serialization.PublicFormat.Raw,
     )
-    return ephemeral_pub, derived
+    return ephemeral_pub, shared
 
 
 def _pqc_decapsulate(private_key_bytes: bytes, ciphertext: bytes) -> Optional[bytes]:
@@ -396,12 +539,11 @@ def _fallback_decapsulate(
     ephemeral_pub = x25519.X25519PublicKey.from_public_bytes(
         ephemeral_public_key_bytes
     )
-    shared = recipient_priv.exchange(ephemeral_pub)
-    return hashlib.sha256(shared).digest()
+    return recipient_priv.exchange(ephemeral_pub)
 
 
 # ---------------------------------------------------------------------------
-# AES-256-GCM symmetric encryption
+# AES-256-GCM symmetric encryption + HKDF-SHA256 key derivation
 # ---------------------------------------------------------------------------
 def aes_gcm_encrypt(
     key: bytes, plaintext: bytes, aad: Optional[bytes] = None
@@ -430,10 +572,32 @@ def aes_gcm_decrypt(
     return aesgcm.decrypt(nonce, ct_with_tag, aad)
 
 
-def _derive_aes_key(shared_secret: bytes) -> bytes:
-    if len(shared_secret) == AES_KEY_BYTES:
-        return shared_secret
-    return hashlib.sha256(shared_secret).digest()[:AES_KEY_BYTES]
+def _derive_aes_key(shared_secret: bytes, mode: str = MODE_FALLBACK) -> bytes:
+    """Derive a 256-bit AES key from a KEM/DH shared secret via HKDF-SHA256."""
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=AES_KEY_BYTES,
+        salt=None,
+        info=f"pqc-security-aes256gcm-v1:{mode}".encode("ascii"),
+    )
+    return hkdf.derive(shared_secret)
+
+
+def _package_aad(
+    mode: str,
+    kem_ciphertext_b64: Optional[str],
+    ephemeral_public_key_b64: Optional[str],
+    aad_version: int = 1,
+) -> bytes:
+    """Canonical associated authenticated data binding package header fields."""
+    return _canonical_json(
+        {
+            "aad_version": aad_version,
+            "ephemeral_public_key_b64": ephemeral_public_key_b64,
+            "kem_ciphertext_b64": kem_ciphertext_b64,
+            "mode": mode,
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -447,6 +611,7 @@ class EncryptedPackage:
     nonce_b64: str
     ciphertext_b64: str
     tag_b64: str
+    aad_version: int = 1
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -456,10 +621,13 @@ class EncryptedPackage:
             "nonce_b64": self.nonce_b64,
             "ciphertext_b64": self.ciphertext_b64,
             "tag_b64": self.tag_b64,
+            "aad_version": self.aad_version,
         }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "EncryptedPackage":
+        if not isinstance(d, dict):
+            raise ValueError("Encrypted package JSON must be an object")
         return cls(
             mode=d["mode"],
             kem_ciphertext_b64=d.get("kem_ciphertext_b64"),
@@ -467,6 +635,7 @@ class EncryptedPackage:
             nonce_b64=d["nonce_b64"],
             ciphertext_b64=d["ciphertext_b64"],
             tag_b64=d["tag_b64"],
+            aad_version=d.get("aad_version", 0),
         )
 
     def to_json(self) -> str:
@@ -482,10 +651,11 @@ def encrypt_for_recipient(
     recipient_public_key_bytes: bytes,
     mode: Optional[str] = None,
 ) -> EncryptedPackage:
-    """Encrypt `plaintext` so only the holder of `recipient_private_key` can read it.
+    """Encrypt `plaintext` so only the holder of `recipient_kem_private_key` can read it.
 
-    Uses ML-KEM-768 (or X25519 fallback) to establish a shared secret, then
-    AES-256-GCM to encrypt the payload.
+    Uses ML-KEM-768 (or X25519 fallback) + HKDF-SHA256 + AES-256-GCM with header
+    fields bound as associated authenticated data (AAD). Fails closed if the
+    requested mode is unavailable.
     """
     if mode is None:
         mode = crypto_mode()
@@ -496,20 +666,25 @@ def encrypt_for_recipient(
 
     if mode == MODE_PQC:
         result = _pqc_encapsulate(recipient_public_key_bytes)
-        if result is not None:
-            kem_ct, shared_secret = result
-            kem_ct_b64 = _b64e(kem_ct)
-        else:
-            mode = MODE_FALLBACK
-
-    if mode == MODE_FALLBACK:
+        if result is None:
+            raise RuntimeError(
+                f"PQC encapsulation ({KEM_ALG_PQC}) failed or liboqs-python is unavailable. "
+                "Refusing to downgrade silently."
+            )
+        kem_ct, shared_secret = result
+        kem_ct_b64 = _b64e(kem_ct)
+    elif mode == MODE_FALLBACK:
         ephemeral_pub, shared_secret = _fallback_encapsulate(
             recipient_public_key_bytes
         )
         ephemeral_pub_b64 = _b64e(ephemeral_pub)
+    else:
+        raise ValueError(f"Unsupported crypto mode: {mode!r}")
 
-    aes_key = _derive_aes_key(shared_secret)
-    nonce, ciphertext, tag = aes_gcm_encrypt(aes_key, plaintext)
+    aad_version = 1
+    aad = _package_aad(mode, kem_ct_b64, ephemeral_pub_b64, aad_version=aad_version)
+    aes_key = _derive_aes_key(shared_secret, mode=mode)
+    nonce, ciphertext, tag = aes_gcm_encrypt(aes_key, plaintext, aad=aad)
 
     return EncryptedPackage(
         mode=mode,
@@ -518,12 +693,17 @@ def encrypt_for_recipient(
         nonce_b64=_b64e(nonce),
         ciphertext_b64=_b64e(ciphertext),
         tag_b64=_b64e(tag),
+        aad_version=aad_version,
     )
 
 
 def decrypt_for_recipient(
     package: EncryptedPackage, recipient_private_key_bytes: bytes
 ) -> bytes:
+    """Decrypt an EncryptedPackage using the recipient's KEM private key.
+
+    Fails closed on missing fields, unavailable PQC backend, or tampered AAD/ciphertext.
+    """
     mode = package.mode
 
     if mode == MODE_PQC:
@@ -534,28 +714,33 @@ def decrypt_for_recipient(
             _b64d(package.kem_ciphertext_b64),
         )
         if shared_secret is None:
-            # Try fallback path as last resort
-            if package.ephemeral_public_key_b64 is None:
-                raise ValueError(
-                    "Decapsulation failed and no ephemeral key present"
-                )
-            shared_secret = _fallback_decapsulate(
-                recipient_private_key_bytes,
-                _b64d(package.ephemeral_public_key_b64),
+            raise RuntimeError(
+                f"PQC decapsulation ({KEM_ALG_PQC}) failed or liboqs-python is unavailable."
             )
-    else:
+    elif mode == MODE_FALLBACK:
         if package.ephemeral_public_key_b64 is None:
             raise ValueError("Fallback package missing ephemeral public key")
         shared_secret = _fallback_decapsulate(
             recipient_private_key_bytes,
             _b64d(package.ephemeral_public_key_b64),
         )
+    else:
+        raise ValueError(f"Unsupported crypto mode: {mode!r}")
 
-    aes_key = _derive_aes_key(shared_secret)
+    aad: Optional[bytes] = None
+    if package.aad_version >= 1:
+        aad = _package_aad(
+            mode,
+            package.kem_ciphertext_b64,
+            package.ephemeral_public_key_b64,
+            aad_version=package.aad_version,
+        )
+
+    aes_key = _derive_aes_key(shared_secret, mode=mode)
     nonce = _b64d(package.nonce_b64)
     ciphertext = _b64d(package.ciphertext_b64)
     tag = _b64d(package.tag_b64)
-    return aes_gcm_decrypt(aes_key, nonce, ciphertext, tag)
+    return aes_gcm_decrypt(aes_key, nonce, ciphertext, tag, aad=aad)
 
 
 # ---------------------------------------------------------------------------
@@ -569,20 +754,36 @@ def hash_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_manifest(folder: Path) -> Dict[str, str]:
+def build_manifest(
+    folder: Path,
+    exclude_path: Optional[Path] = None,
+    reject_symlinks: bool = True,
+) -> Dict[str, str]:
     """Recursively hash every file in `folder`, returning {relative_path: sha256_hex}.
 
-    Files ending with SIG_FILE_EXTENSION are excluded (they are the signature
-    manifest itself, not part of the artifact).
+    If `exclude_path` is provided and resides inside `folder`, only that exact
+    signature manifest file is excluded (instead of blindly ignoring every
+    `*.sig` file inside the artifact directory).
     """
     folder = folder.resolve()
+    excluded_resolved = exclude_path.resolve() if exclude_path is not None else None
     manifest: Dict[str, str] = {}
-    for root, _dirs, files in os.walk(folder):
+    for root, dirs, files in os.walk(folder, followlinks=False):
+        if reject_symlinks:
+            for dname in dirs:
+                dpath = Path(root) / dname
+                if dpath.is_symlink():
+                    raise ValueError(f"Symlink directory not allowed in artifact: {dpath}")
         for name in files:
             full = Path(root) / name
-            rel = full.relative_to(folder).as_posix()
-            if rel.endswith(SIG_FILE_EXTENSION):
+            if full.is_symlink():
+                if reject_symlinks:
+                    raise ValueError(f"Symlink file not allowed in artifact: {full}")
                 continue
+            resolved = full.resolve()
+            if excluded_resolved is not None and resolved == excluded_resolved:
+                continue
+            rel = full.relative_to(folder).as_posix()
             manifest[rel] = hash_file(full)
     return dict(sorted(manifest.items()))
 
@@ -604,8 +805,9 @@ def sign_folder(
     if not folder.is_dir():
         raise NotADirectoryError(f"Not a directory: {folder}")
 
+    output = Path(output_sig) if output_sig else folder / (folder.name + SIG_FILE_EXTENSION)
     keypair = Keypair.load(keypair_path)
-    manifest = build_manifest(folder)
+    manifest = build_manifest(folder, exclude_path=output)
     manifest_bytes = _canonical_json(manifest)
     manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
     signature = sign_data(keypair.private_bytes(), manifest_bytes, keypair.mode)
@@ -621,10 +823,10 @@ def sign_folder(
         "warning": DEV_WARNING,
     }
 
-    output = Path(output_sig) if output_sig else folder / (folder.name + SIG_FILE_EXTENSION)
+    output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(sig_data, indent=2) + "\n", encoding="utf-8")
     print(f"[OK] Signed {len(manifest)} file(s) -> {output}")
-    print(DEV_WARNING)
+    print(DEV_WARNING, file=sys.stderr)
     return output
 
 
@@ -641,6 +843,10 @@ def verify_folder(
     folder = Path(folder).resolve()
     sig = Path(sig_path)
 
+    if not folder.is_dir():
+        print(f"[TAMPERED] Artifact folder not found: {folder}")
+        return False
+
     if not sig.exists():
         print(f"[TAMPERED] Signature file not found: {sig}")
         return False
@@ -651,16 +857,38 @@ def verify_folder(
         print(f"[TAMPERED] Signature file is not valid JSON: {e}")
         return False
 
-    mode = sig_data.get("mode", MODE_FALLBACK)
-    manifest: Dict[str, str] = sig_data.get("manifest", {})
+    if not isinstance(sig_data, dict):
+        print("[TAMPERED] Signature file JSON must be an object")
+        return False
+
+    mode = sig_data.get("mode")
+    if mode not in (MODE_PQC, MODE_FALLBACK):
+        print(f"[TAMPERED] Unsupported or missing mode in signature file: {mode!r}")
+        return False
+
+    manifest = sig_data.get("manifest")
+    if not isinstance(manifest, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in manifest.items()
+    ):
+        print("[TAMPERED] Signature file has invalid manifest format")
+        return False
+
     signature_b64 = sig_data.get("signature_b64")
     if not signature_b64:
         print("[TAMPERED] Signature file missing signature_b64")
         return False
-    signature = _b64d(signature_b64)
+    try:
+        signature = _b64d(signature_b64)
+    except ValueError as e:
+        print(f"[TAMPERED] Invalid signature encoding: {e}")
+        return False
 
-    # Rebuild manifest from disk
-    current = build_manifest(folder)
+    # Rebuild manifest from disk (excluding only this exact .sig file if inside folder)
+    try:
+        current = build_manifest(folder, exclude_path=sig)
+    except Exception as e:
+        print(f"[TAMPERED] Failed to scan artifact folder: {e}")
+        return False
 
     # 1. File set comparison
     if set(current.keys()) != set(manifest.keys()):
@@ -689,7 +917,10 @@ def verify_folder(
     current_manifest_bytes = _canonical_json(manifest)
     current_hash = hashlib.sha256(current_manifest_bytes).hexdigest()
     stored_hash = sig_data.get("manifest_hash")
-    if stored_hash and stored_hash != current_hash:
+    if not stored_hash:
+        print("[TAMPERED] Signature file missing manifest_hash")
+        return False
+    if stored_hash != current_hash:
         print("[TAMPERED] Manifest hash mismatch (manifest may have been edited)")
         return False
 
@@ -698,6 +929,17 @@ def verify_folder(
     if public_key_path:
         try:
             kp = Keypair.load(public_key_path)
+            if kp.mode != mode:
+                print(
+                    f"[TAMPERED] Key mode mismatch: signature={mode}, public key={kp.mode}"
+                )
+                return False
+            sig_alg = sig_data.get("algorithm")
+            if sig_alg and kp.algorithm != sig_alg:
+                print(
+                    f"[TAMPERED] Algorithm mismatch: signature={sig_alg}, public key={kp.algorithm}"
+                )
+                return False
             public_key_b64 = kp.public_key_b64
         except Exception as e:
             print(f"[TAMPERED] Could not load public key: {e}")
@@ -714,9 +956,14 @@ def verify_folder(
         print("[TAMPERED] No public key available for verification")
         return False
 
-    if not verify_signature(
-        _b64d(public_key_b64), current_manifest_bytes, signature, mode
-    ):
+    try:
+        public_key_bytes = _b64d(public_key_b64)
+        ok = verify_signature(public_key_bytes, current_manifest_bytes, signature, mode)
+    except Exception as e:
+        print(f"[TAMPERED] Signature verification error: {e}")
+        return False
+
+    if not ok:
         print("[TAMPERED] Signature verification failed")
         return False
 
@@ -747,6 +994,15 @@ def _cmd_generate_keypair(args: argparse.Namespace) -> int:
     )
     out = Path(args.out) if args.out else Path(f"keypair_{kp.algorithm}_{kp.mode}.json")
     kp.save(out)
+    if args.pub_out:
+        kp.save_public(args.pub_out)
+    print(f"Mode: {kp.mode} | Signing: {kp.algorithm} | KEM: {kp.kem_algorithm}")
+    return 0
+
+
+def _cmd_export_public(args: argparse.Namespace) -> int:
+    kp = Keypair.load(args.key)
+    kp.save_public(args.out)
     return 0
 
 
@@ -771,8 +1027,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_gen = sub.add_parser("generate-keypair", help="Generate a dev-machine signing keypair")
+    p_gen = sub.add_parser(
+        "generate-keypair", help="Generate a dev-machine dual signing + KEM keypair"
+    )
     p_gen.add_argument("--out", default=None, help="Output keypair JSON path")
+    p_gen.add_argument(
+        "--pub-out",
+        default=None,
+        help="Optional path to also write a public-key-only JSON bundle",
+    )
     p_gen.add_argument("--sig-alg", default=SIG_ALG_PQC, choices=[SIG_ALG_PQC, SIG_ALG_FALLBACK])
     p_gen.add_argument(
         "--fallback", action="store_true", help="Force classical fallback even if liboqs is present"
@@ -784,6 +1047,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_gen.set_defaults(func=_cmd_generate_keypair)
 
+    p_pub = sub.add_parser(
+        "export-public", help="Export a public-key-only JSON bundle (no private keys)"
+    )
+    p_pub.add_argument("--key", required=True, help="Source keypair JSON path")
+    p_pub.add_argument("--out", required=True, help="Output public-only JSON path")
+    p_pub.set_defaults(func=_cmd_export_public)
+
     p_sign = sub.add_parser("sign-folder", help="Sign a folder/build artifact")
     p_sign.add_argument("folder", help="Folder to sign")
     p_sign.add_argument("--key", required=True, help="Keypair JSON path")
@@ -794,7 +1064,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("folder", help="Folder to verify")
     p_verify.add_argument("--sig", required=True, help="Signature .sig path")
     p_verify.add_argument(
-        "--pub", default=None, help="Public key JSON path (optional; embedded in .sig)"
+        "--pub", default=None, help="Public key JSON path (recommended; embedded in .sig)"
     )
     p_verify.set_defaults(func=_cmd_verify_folder)
 
@@ -804,7 +1074,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exit.add_argument("folder", help="Folder to verify")
     p_exit.add_argument("--sig", required=True, help="Signature .sig path")
     p_exit.add_argument(
-        "--pub", default=None, help="Public key JSON path (optional; embedded in .sig)"
+        "--pub", default=None, help="Public key JSON path (recommended; embedded in .sig)"
     )
     p_exit.set_defaults(func=_cmd_verify_or_exit)
 

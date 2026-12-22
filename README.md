@@ -58,30 +58,33 @@ python viewer_app.py --help
 
 ## Quick-Test Commands
 
-### 1. `crypto_core.py` — Generate keypair, sign, verify
+### 1. `crypto_core.py` — Generate keypair, export public bundle, sign, verify
 ```cmd
-# Generate a dev-machine signing keypair (PQC if liboqs available, else Ed25519)
-python crypto_core.py generate-keypair --out keys/dev_keypair.json
+# Generate a dev-machine dual signing + KEM keypair (PQC if liboqs available, else Ed25519 + X25519)
+python crypto_core.py generate-keypair --out keys/dev_keypair.json --pub-out keys/dev_public.json
+
+# Or export a public-key-only bundle later (no private keys inside)
+python crypto_core.py export-public --key keys/dev_keypair.json --out keys/dev_public.json
 
 # Generate with system-specific entropy (hostname, MAC, processor, user mixed in)
-python crypto_core.py generate-keypair --out keys/dev_keypair.json --system-entropy
+python crypto_core.py generate-keypair --out keys/dev_keypair.json --pub-out keys/dev_public.json --system-entropy
 
-# Sign a folder (creates artifacts/demo.sig)
+# Sign a folder (creates signatures\demo.sig)
 mkdir artifacts\demo
-echo "hello world" > artifacts\demo\file.txt
+echo hello world > artifacts\demo\file.txt
 python crypto_core.py sign-folder artifacts\demo --key keys/dev_keypair.json --out signatures\demo.sig
 
-# Verify the artifact
-python crypto_core.py verify-folder artifacts\demo --sig signatures\demo.sig
+# Verify the artifact using the separate public key bundle (recommended)
+python crypto_core.py verify-folder artifacts\demo --sig signatures\demo.sig --pub keys/dev_public.json
 
 # Startup integration: exit non-zero if tampered
-python crypto_core.py verify-or-exit artifacts\demo --sig signatures\demo.sig
+python crypto_core.py verify-or-exit artifacts\demo --sig signatures\demo.sig --pub keys/dev_public.json
 ```
 
 ### 2. `presence_guard.py` — Presence auto-lock
 ```cmd
-# Headless test (no webcam window, 5 FPS, 7 s timeout)
-python presence_guard.py --headless --timeout 7 --fps 5
+# Headless dry-run test (no webcam window, logs locks without locking OS)
+python presence_guard.py --headless --dry-run --timeout 7 --fps 5
 
 # Interactive test (opens 320x240 preview window, press 'q' to quit)
 python presence_guard.py --timeout 10 --fps 5
@@ -94,14 +97,17 @@ python presence_guard.py --no-liveness --timeout 5
 
 ### 3. `audit_logger.py` — Hash-chained audit log + encryption
 ```cmd
-# Log a test event
-python audit_logger.py log session_start '{"token_id": "abc123"}'
+# Log a test event (Windows cmd.exe requires escaped double quotes)
+python audit_logger.py log session_start "{\"token_id\": \"abc123\"}"
 
 # Verify the hash chain
 python audit_logger.py verify
 
-# Batch + encrypt pending entries (uses dev_keypair.json public key)
-python audit_logger.py batch --pub keys/dev_keypair.json --mock-sync
+# Batch + encrypt pending entries (uses public-only bundle with KEM public key)
+python audit_logger.py batch --pub keys/dev_public.json --mock-sync
+
+# Retry uploading encrypted-but-unsynced local blobs without re-encrypting
+python audit_logger.py sync
 
 # List recent entries (E=encrypted, S=synced)
 python audit_logger.py entries --limit 10
@@ -110,20 +116,26 @@ python audit_logger.py entries --limit 10
 
 ### 4. `viewer_app.py` — Zero-Trust log viewer
 ```cmd
-# List blobs with chain status
+# List blobs with cross-blob chain status
 python viewer_app.py --blob-dir logs --key keys/dev_keypair.json list
 
-# Verify all blobs, print entries with [VALID]/[TAMPERED] badges
+# Verify all blobs end-to-end, print entries with [VALID]/[TAMPERED] badges
 python viewer_app.py --blob-dir logs --key keys/dev_keypair.json verify
 
 # Show full detail of one blob
-python viewer_app.py --blob-dir logs --key keys/dev_keypair.json show batch_20241217_120000_5.pqcblob
+python viewer_app.py --blob-dir logs --key keys/dev_keypair.json show batch_20241217_120000_000000_5_abcdef.pqcblob
 
 # Start local Web UI (http://127.0.0.1:8080)
 python viewer_app.py --serve --blob-dir logs --key keys/dev_keypair.json
 ```
-> **Web UI:** High-contrast black/orange/white, Glass cards, hash-chain badges per entry.  
-> **Read-only:** No write/delete endpoints exist.
+> **Web UI:** High-contrast black/orange/white, Glass cards, event search filter, cross-blob chain badges, CSP/XSS hardening.  
+> **Read-only:** Write HTTP methods (`POST`, `PUT`, `DELETE`, `PATCH`) return `405 Method Not Allowed`.
+
+### 5. Run Automated Tests
+```cmd
+python -m unittest discover -s tests -v
+```
+> Runs with Python's built-in `unittest` (no `pytest`, `liboqs`, `opencv`, or `mediapipe` required for core tests).
 
 ---
 
@@ -133,12 +145,13 @@ python viewer_app.py --serve --blob-dir logs --key keys/dev_keypair.json
 
 | Threat | Mitigation |
 |--------|------------|
-| **Post-quantum key exchange compromise** | ML-KEM-768 (FIPS 203) for key encapsulation; fallback to X25519 if liboqs unavailable |
+| **Post-quantum key exchange compromise** | ML-KEM-768 (FIPS 203) for key encapsulation; fallback to X25519 if liboqs unavailable (separate KEM keypair, never reuses signing key) |
 | **Post-quantum signature forgery** | ML-DSA-65 (FIPS 204) for signing artifacts; fallback to Ed25519 |
-| **Build/artifact tampering** | `.sig` manifest with SHA-256 per file + ML-DSA-65 signature; any single-byte change invalidates |
-| **Audit log tampering / deletion** | SHA-256 hash chain (`entry_hash = SHA256(prev_hash + timestamp + event_json)`); broken chain detected at exact entry |
-| **Unauthorized log reading** | Log batches encrypted with ML-KEM-768 + AES-256-GCM; only analyst's individual private key can decrypt |
-| **Walk-away / unattended access** | `presence_guard.py` locks workstation after configurable away timeout (default 7 s) with liveness (blink/micro-movement) |
+| **Silent cryptographic downgrade** | Runtime sign/verify/encrypt/decrypt fail closed if PQC mode is unavailable |
+| **Build/artifact tampering** | `.sig` manifest with SHA-256 per file + ML-DSA-65/Ed25519 signature; rejects symlinks and detects extra `.sig` files dropped inside artifact dirs |
+| **Audit log tampering / deletion / type spoofing** | Canonical SHA-256 hash chain covering `prev_hash`, `timestamp`, `event_type`, and `event_json`, verified across blob boundaries from genesis |
+| **Unauthorized log reading / header tampering** | Log batches encrypted with ML-KEM-768 (or X25519) + HKDF-SHA256 + AES-256-GCM with header fields bound as AAD |
+| **Walk-away / unattended access** | `presence_guard.py` locks workstation after configurable away timeout (default 7 s) with yaw/pitch pose check and liveness (blink/micro-movement) |
 | **In-memory session theft on lock** | `SessionTokenStore.clear_all()` invoked on every lock event |
 
 ### What Requires Separate Hardware / Server Controls
