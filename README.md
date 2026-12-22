@@ -1,5 +1,9 @@
 # Post-Quantum Security & Anti-Tamper System
 
+[![CI](https://github.com/anuragjohnson08-hub/post-quantum-security/actions/workflows/ci.yml/badge.svg)](https://github.com/anuragjohnson08-hub/post-quantum-security/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
+
 A lightweight, modular **hybrid post-quantum security stack** designed to run cleanly on low-spec machines (e.g., Windows 10, Intel Core i3 8th Gen, 4 GB RAM, integrated graphics) as well as Linux/macOS servers.
 
 It provides **hybrid post-quantum cryptography** (`X25519+ML-KEM-768` & `Ed25519+ML-DSA-65`), **tamper-evident hash-chained audit logging**, **Encrypt-then-Sign `.pqcblob` archives**, a **read-only Zero-Trust log viewer**, and **local presence-based auto-lock**.
@@ -289,6 +293,14 @@ python -m unittest discover -s tests -v
 - [ ] Rotate analyst keys periodically; integrate with your IdP (Entra ID, Okta, etc.)
 - [ ] Add **log integrity monitoring** (alert on `verify_chain()` → `valid=False`)
 - [ ] Run `crypto_core.py verify-or-exit` at application startup in your protected app
+
+---
+
+## Feedback & Contributing
+
+- **Found a bug or idea?** Open an issue using the [Bug Report or Feature Request template](https://github.com/anuragjohnson08-hub/post-quantum-security/issues/new/choose).
+- **Want to contribute?** See [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Found a security vulnerability?** Report it privately via [SECURITY.md](SECURITY.md).
 
 ---
 
