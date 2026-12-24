@@ -1,0 +1,26 @@
+[project]
+name = "post-quantum-security"
+version = "0.2.0"
+description = "Lightweight post-quantum & hybrid security stack with tamper-evident audit logging, zero-trust viewer, and presence auto-lock."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "cryptography>=41.0.0",
+]
+
+[project.optional-dependencies]
+pqc = [
+    "liboqs-python>=0.10.0",
+]
+vision = [
+    "opencv-python>=4.8.0",
+    "mediapipe>=0.10.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

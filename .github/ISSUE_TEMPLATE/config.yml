@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/anuragjohnson08-hub/post-quantum-security/security/advisories/new
+    about: Please report security flaws privately instead of opening a public issue.
+  - name: Project README & Setup Guide
+    url: https://github.com/anuragjohnson08-hub/post-quantum-security#readme
+    about: Quick-start commands, architecture overview, and supported use cases.

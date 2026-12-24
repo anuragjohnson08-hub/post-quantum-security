@@ -1,0 +1,31 @@
+name: Feature Request / Enhancement
+description: Suggest a security improvement, CloudSyncAdapter, OS support, or UX enhancement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or gap does this address?
+      description: Describe the security, usability, or compatibility gap.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should it work? Any tradeoffs (dependencies, RAM/CPU on low-spec hardware, backward compatibility)?
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: area
+    attributes:
+      label: Area
+      options:
+        - label: Hybrid / PQC Cryptography (`crypto_core.py`)
+        - label: Audit Chain / Cloud Sync (`audit_logger.py`)
+        - label: Zero-Trust Viewer (`viewer_app.py`)
+        - label: Presence Auto-Lock (`presence_guard.py`)
+        - label: Tests / CI / Docs

@@ -59,7 +59,6 @@ def _import_heavy() -> bool:
     try:
         import cv2 as _cv2  # type: ignore
         import mediapipe as _mp  # type: ignore
-        from mediapipe.framework.formats import landmark_pb2  # noqa: F401
         cv2 = _cv2
         mp = _mp
         mp_face_mesh = _mp.solutions.face_mesh
@@ -99,12 +98,14 @@ class GuardConfig:
     away_timeout_seconds: float = 7.0
     ear_threshold: float = 0.21          # below this => eye closed (blink)
     ear_consecutive_frames: int = 2      # frames below threshold to count a blink
-    head_yaw_threshold: float = 0.10     # nose offset ratio => head turned away
-    head_pitch_threshold: float = 0.12   # nose vertical offset => looking down/up
+    head_yaw_threshold: float = 0.15     # nose horizontal offset ratio => head turned away
+    neutral_pitch_ratio: float = 0.45    # typical straight-ahead nose-to-eye / face-height ratio
+    head_pitch_threshold: float = 0.18   # deviation from neutral_pitch_ratio => looking down/up
     movement_threshold: float = 0.005    # min landmark displacement for liveness
     log_file: str = "presence_guard.log"
     enable_liveness: bool = True
     headless: bool = False
+    dry_run: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -140,11 +141,20 @@ class LivenessDetector:
 
     def __init__(self, config: GuardConfig) -> None:
         self.config = config
-        self._blink_counter_left = 0
-        self._blink_counter_right = 0
+        self._blink_counter = 0
         self._blink_total = 0
         self._prev_landmarks: Optional[list] = None
         self._movement_history: Deque[float] = deque(maxlen=30)
+
+    def reset(self) -> None:
+        """Reset transient tracking state when no face is detected.
+
+        Prevents a stale previous face's landmarks from registering as fake
+        micro-movement when a static photo is presented after absence.
+        """
+        self._blink_counter = 0
+        self._prev_landmarks = None
+        self._movement_history.clear()
 
     @staticmethod
     def _dist(p1, p2) -> float:
@@ -181,14 +191,12 @@ class LivenessDetector:
         mean_ear = (left_ear + right_ear) / 2.0
 
         if mean_ear < self.config.ear_threshold:
-            self._blink_counter_left += 1
-            self._blink_counter_right += 1
+            self._blink_counter += 1
         else:
-            if self._blink_counter_left >= self.config.ear_consecutive_frames:
+            if self._blink_counter >= self.config.ear_consecutive_frames:
                 self._blink_total += 1
                 result["blink_detected"] = True
-            self._blink_counter_left = 0
-            self._blink_counter_right = 0
+            self._blink_counter = 0
 
         result["blink_total"] = self._blink_total
         result["ear"] = mean_ear
@@ -209,14 +217,14 @@ class LivenessDetector:
         self._movement_history.append(movement)
         result["micro_movement"] = movement
 
-        # Liveness is "ok" if we see either recent blinks OR micro-movement.
+        # Liveness is "ok" if we see recent blinks OR micro-movement (with brief warmup).
         recent_movement = any(m > self.config.movement_threshold
                               for m in self._movement_history)
         result["liveness_ok"] = (
             result["blink_detected"] or recent_movement or len(self._movement_history) < 5
         )
 
-        self._prev_landmarks = landmarks
+        self._prev_landmarks = list(landmarks)
         return result
 
 
@@ -232,9 +240,17 @@ class HeadPoseEstimator:
         """
         Returns (facing, metrics).
         Uses nose tip relative to eye-outer-corners midpoint as a yaw proxy,
-        and nose-to-chin vertical ratio as a pitch proxy.
+        and deviation of the nose-to-eye / eye-to-chin vertical ratio from
+        `config.neutral_pitch_ratio` as a pitch proxy.
         """
-        metrics = {"yaw_ratio": 0.0, "pitch_ratio": 0.0, "facing": True}
+        metrics = {
+            "yaw_ratio": 0.0,
+            "pitch_ratio": 0.0,
+            "pitch_offset": 0.0,
+            "facing": False,
+        }
+        if width <= 0 or height <= 0:
+            return False, metrics
         try:
             nose = landmarks[LM_NOSE_TIP]
             chin = landmarks[LM_CHIN]
@@ -253,17 +269,23 @@ class HeadPoseEstimator:
         eye_mid_y_px = eye_mid_y * height
         chin_y = chin.y * height
 
-        face_width = abs((right_eye.x - left_eye.x) * width) or 1.0
-        face_height = abs((chin_y - eye_mid_y_px)) or 1.0
+        face_width = abs((right_eye.x - left_eye.x) * width)
+        face_height = abs(chin_y - eye_mid_y_px)
+        if face_width < 1e-6 or face_height < 1e-6:
+            return False, metrics
 
         yaw_ratio = abs(nose_x - eye_mid_x_px) / face_width
-        pitch_ratio = abs(nose_y - eye_mid_y_px) / face_height
+        pitch_ratio = (nose_y - eye_mid_y_px) / face_height
+        pitch_offset = abs(pitch_ratio - config.neutral_pitch_ratio)
 
         metrics["yaw_ratio"] = yaw_ratio
         metrics["pitch_ratio"] = pitch_ratio
+        metrics["pitch_offset"] = pitch_offset
 
-        facing = (yaw_ratio < config.head_yaw_threshold and
-                  pitch_ratio < config.head_pitch_threshold)
+        facing = (
+            yaw_ratio < config.head_yaw_threshold
+            and pitch_offset < config.head_pitch_threshold
+        )
         metrics["facing"] = facing
         return facing, metrics
 
@@ -277,6 +299,7 @@ class PresenceGuard:
         self.running = False
         self.away_start: Optional[float] = None
         self.last_seen_facing: Optional[float] = None
+        self._locked_this_episode = False
         self.frame_count = 0
         self.tokens = SessionTokenStore()
         self.liveness = LivenessDetector(config)
@@ -311,13 +334,21 @@ class PresenceGuard:
 
     # -- actions ---------------------------------------------------------
     def lock_workstation(self) -> None:
-        """Lock the Windows session and clear in-memory tokens."""
+        """Lock the Windows session (or simulate in dry-run/non-Windows) and clear tokens."""
         logging.warning("[LOCK] Away threshold exceeded. Locking workstation.")
         print("\n[LOCK] User away too long — locking workstation.")
         self.tokens.clear_all()
+        if self.config.dry_run:
+            logging.info("[LOCK] Dry-run mode enabled; skipped OS lock call.")
+            return
+        if sys.platform != "win32":
+            logging.warning(
+                f"[LOCK] OS workstation lock is only implemented for Windows (current: {sys.platform})."
+            )
+            return
         try:
-            ctypes.windll.user32.LockWorkStation()
-        except Exception as exc:  # pragma: no cover - non-Windows or API failure
+            ctypes.windll.user32.LockWorkStation()  # type: ignore[attr-defined]
+        except Exception as exc:  # pragma: no cover - Windows API failure
             logging.error(f"[LOCK] LockWorkStation failed: {exc}")
             print(f"[LOCK] LockWorkStation failed: {exc}")
 
@@ -337,17 +368,19 @@ class PresenceGuard:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         rgb.flags.writeable = False  # avoid copy in MediaPipe
 
-        if self.face_mesh is None:
-            results = None
-        else:
-            results = self.face_mesh.process(rgb)
+        results = self.face_mesh.process(rgb) if self.face_mesh is not None else None
 
         facing = False
-        liv = {"liveness_ok": True, "blink_detected": False, "micro_movement": 0.0}
+        liv = {
+            "liveness_ok": True,
+            "blink_detected": False,
+            "blink_total": self.liveness._blink_total,
+            "micro_movement": 0.0,
+        }
 
-        if results.multi_face_landmarks:
+        if results is not None and results.multi_face_landmarks:
             landmarks = results.multi_face_landmarks[0].landmark
-            facing, pose_metrics = self.pose.is_facing_screen(
+            facing, _pose_metrics = self.pose.is_facing_screen(
                 landmarks, self.config.width, self.config.height, self.config
             )
             liv = self.liveness.update(landmarks)
@@ -356,34 +389,27 @@ class PresenceGuard:
             if not liv["liveness_ok"]:
                 facing = False
                 self.log_event("[SPOOF] Liveness check failed — treating as away")
-
-            now = time.time()
-            if facing:
-                self.last_seen_facing = now
-                if self.away_start is not None:
-                    away_duration = now - self.away_start
-                    self.log_event(
-                        f"[RETURN] User facing screen again after {away_duration:.1f}s away"
-                    )
-                    self.away_start = None
         else:
-            # No face detected at all.
+            # No face detected at all; clear liveness history to avoid stale jumps.
+            self.liveness.reset()
             facing = False
 
-        # ---- Timeout state machine ------------------------------------
-        now = time.time()
+        # ---- Timeout state machine (monotonic clock) -------------------
+        now = time.monotonic()
         if not facing:
             if self.away_start is None:
                 self.away_start = now
+                self._locked_this_episode = False
                 self.log_event("[AWAY] User not facing screen / face not detected")
-            elif now - self.away_start >= self.config.away_timeout_seconds:
-                # Lock once per away episode.
-                if self.last_seen_facing is None or self.away_start > self.last_seen_facing:
-                    self.lock_workstation()
-                    self.last_seen_facing = now
+            elif (
+                not self._locked_this_episode
+                and now - self.away_start >= self.config.away_timeout_seconds
+            ):
+                self._locked_this_episode = True
+                self.lock_workstation()
         else:
-            # User is facing the screen: reset the away timer.
             self.last_seen_facing = now
+            self._locked_this_episode = False
             if self.away_start is not None:
                 away_duration = now - self.away_start
                 self.log_event(
@@ -406,7 +432,7 @@ class PresenceGuard:
         )
         cv2.putText(
             frame, f"Liveness: {'OK' if liv['liveness_ok'] else 'CHECK'} "
-                   f"Blinks:{liv['blink_total']}", (10, self.config.height - 30),
+                   f"Blinks:{liv.get('blink_total', 0)}", (10, self.config.height - 30),
             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1,
         )
         cv2.putText(
@@ -447,15 +473,16 @@ class PresenceGuard:
         logging.info(
             f"[GUARD] Started. timeout={self.config.away_timeout_seconds}s "
             f"fps={self.config.target_fps} "
-            f"liveness={'on' if self.config.enable_liveness else 'off'}"
+            f"liveness={'on' if self.config.enable_liveness else 'off'} "
+            f"dry_run={'on' if self.config.dry_run else 'off'}"
         )
-        print("[GUARD] Press 'q' in the preview window to quit.")
+        print("[GUARD] Press 'q' in the preview window (or Ctrl+C) to quit.")
 
         last_process_time = 0.0
 
         try:
             while self.running:
-                now = time.time()
+                now = time.monotonic()
 
                 # Frame-rate cap: only process a new frame when budget allows.
                 if now - last_process_time < self.min_frame_interval:
@@ -509,12 +536,17 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Log file path (default: presence_guard.log)")
     parser.add_argument("--headless", action="store_true",
                         help="Run without opening an OpenCV preview window")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Log lock events and clear tokens without locking the OS")
     return parser
 
 
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.width <= 0 or args.height <= 0 or args.fps <= 0 or args.timeout <= 0:
+        parser.error("--width, --height, --fps, and --timeout must be positive numbers")
 
     logging.basicConfig(
         level=logging.INFO,
@@ -534,6 +566,7 @@ def main(argv=None) -> int:
         enable_liveness=not args.no_liveness,
         log_file=args.log_file,
         headless=args.headless,
+        dry_run=args.dry_run,
     )
 
     guard = PresenceGuard(config)
