@@ -1,0 +1,82 @@
+name: Security
+
+on:
+  push:
+    branches: [main, "enhance/**"]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  secret-and-artifact-guard:
+    name: Secret & Artifact Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Block committed private keys, blobs, and databases
+        run: |
+          python3 - <<'EOF'
+          import json
+          import pathlib
+          import sys
+
+          root = pathlib.Path(".")
+          forbidden_exts = {".pqcblob", ".sig", ".db", ".pem", ".key"}
+          secret_fields = {
+              "private_key_b64",
+              "kem_private_key_b64",
+              "classical_private_key_b64",
+              "classical_kem_private_key_b64",
+          }
+          violations = []
+
+          for path in root.rglob("*"):
+              if not path.is_file() or ".git" in path.parts:
+                  continue
+              if path.suffix.lower() in forbidden_exts:
+                  violations.append(f"Forbidden artifact file committed: {path}")
+              if "keys" in path.parts and path.name != ".gitkeep":
+                  violations.append(f"File inside keys/ committed: {path}")
+              if path.suffix.lower() == ".json":
+                  try:
+                      data = json.loads(path.read_text(encoding="utf-8"))
+                  except Exception:
+                      continue
+                  if isinstance(data, dict):
+                      found = secret_fields.intersection(data.keys())
+                      if found:
+                          violations.append(f"Private key field(s) {sorted(found)} in {path}")
+                      if data.get("format") == "pqc-keypair-encrypted-v1":
+                          violations.append(f"Encrypted keypair committed: {path}")
+
+          if violations:
+              print("SECURITY GUARD FAILED:")
+              for v in violations:
+                  print(f"  - {v}")
+              sys.exit(1)
+          print("[OK] No private keys, blobs, signatures, or DB files found in repo.")
+          EOF
+
+  bandit:
+    name: Bandit SAST
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Bandit
+        run: python -m pip install --upgrade pip bandit
+
+      - name: Run Bandit static security analysis
+        run: bandit -q -ll -x tests crypto_core.py audit_logger.py viewer_app.py presence_guard.py doctor.py

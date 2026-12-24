@@ -41,6 +41,7 @@ Please keep core modules **lightweight and zero-extra-dependency** (stdlib + `cr
 
 ## Security & PR Guidelines
 
-- Never commit real keys, `.pqcblob` files, `.sig` files, `.db` files, or passphrases (covered by `.gitignore`).
+- Enable the local pre-commit guard: `git config core.hooksPath .githooks` (blocks accidentally staging keys, `.pqcblob`, `.sig`, `.db`, or syntax errors).
+- Never commit real keys, `.pqcblob` files, `.sig` files, `.db` files, or passphrases (covered by `.gitignore` and CI's `Secret & Artifact Guard`).
 - Keep changes focused, preserve fail-closed behavior (no silent cryptographic downgrades), and add `unittest` coverage for any bug fix or new feature.
 - Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
