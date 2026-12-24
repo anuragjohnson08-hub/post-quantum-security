@@ -384,26 +384,32 @@ class AuditLogger:
         Set `include_encrypted=True` to include entries that were encrypted into
         a local blob whose upload has not yet succeeded.
         """
-        where = "synced = 0" if include_encrypted else "encrypted = 0 AND synced = 0"
         conn = self._connect()
         with self._lock:
-            if limit is not None:
-                rows = conn.execute(
-                    f"""
-                    SELECT * FROM audit_entries
-                    WHERE {where}
-                    ORDER BY id ASC LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
+            if include_encrypted:
+                if limit is not None:
+                    rows = conn.execute(
+                        "SELECT * FROM audit_entries WHERE synced = 0 ORDER BY id ASC LIMIT ?",
+                        (limit,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM audit_entries WHERE synced = 0 ORDER BY id ASC"
+                    ).fetchall()
             else:
-                rows = conn.execute(
-                    f"""
-                    SELECT * FROM audit_entries
-                    WHERE {where}
-                    ORDER BY id ASC
-                    """
-                ).fetchall()
+                if limit is not None:
+                    rows = conn.execute(
+                        "SELECT * FROM audit_entries "
+                        "WHERE encrypted = 0 AND synced = 0 "
+                        "ORDER BY id ASC LIMIT ?",
+                        (limit,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM audit_entries "
+                        "WHERE encrypted = 0 AND synced = 0 "
+                        "ORDER BY id ASC"
+                    ).fetchall()
         return [self._row_to_entry(r) for r in rows]
 
     def batch_and_encrypt(
